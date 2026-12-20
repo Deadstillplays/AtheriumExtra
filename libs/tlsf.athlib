@@ -219,15 +219,51 @@ fn tlsf_alloc(t: int, size: int) -> int {
     return blk + 16;
 }
 
+priv fn _tlsf_trim_tail(t: int, blk: int, bsz: int, pfree: int, need_sz: int) {
+    let rem: int = bsz - need_sz;
+    if (rem < TLSF_MIN_BLK) { return; }
+    let aend: int = load64(t + 16);
+    let tail: int = blk + need_sz;
+    let tail_sz: int = rem;
+    let after: int = tail + tail_sz;
+    if (after < aend) {
+        let ah: int = load64(after + 0);
+        if ((ah & _TLSF_FREE_BIT) != 0) {
+            let absz: int = _tlsf_blk_size(ah);
+            _tlsf_remove_free(t, after, absz);
+            tail_sz = tail_sz + absz;
+            after = tail + tail_sz;
+        }
+    }
+    store64(blk + 0, _tlsf_pack_hdr(t, blk, need_sz, pfree));
+    store64(tail + 0, _tlsf_pack_hdr(t, tail, tail_sz, _TLSF_FREE_BIT));
+    store64(tail + 8, blk);
+    if (after <= aend) {
+        let nh: int = load64(after + 0);
+        let nbsz: int = _tlsf_blk_size(nh);
+        store64(after + 0, _tlsf_pack_hdr(t, after, nbsz, (nh & _TLSF_FREE_BIT) | _TLSF_PFREE_BIT));
+        store64(after + 8, tail);
+    }
+    _tlsf_insert_free(t, tail, tail_sz);
+    store64(t + 32, load64(t + 32) - rem);
+}
+
 fn tlsf_alloc_aligned(t: int, size: int, align: int) -> int {
     if (align <= 16) { return tlsf_alloc(t, size); }
     if (t <= 0 || size <= 0 || (align & (align - 1)) != 0 || load64(t) != TLSF_MAGIC) { return 0; }
+    let need_sz: int = (16 + size + 15) & (-16);
+    if (need_sz < TLSF_MIN_BLK) { need_sz = TLSF_MIN_BLK; }
     // Over-allocate enough to split off an aligned >=32B free prefix block if needed.
     let gap_req: int = align + TLSF_MIN_BLK;
     if (size > 0x7FFFFFFFFFFF0000 - gap_req) { return 0; }
     let p: int = tlsf_alloc(t, size + gap_req);
     if (p == 0) { return 0; }
-    if ((p & (align - 1)) == 0) { return p; }
+    if ((p & (align - 1)) == 0) {
+        let ablk: int = p - 16;
+        let ahdr: int = load64(ablk + 0);
+        _tlsf_trim_tail(t, ablk, _tlsf_blk_size(ahdr), ahdr & _TLSF_PFREE_BIT, need_sz);
+        return p;
+    }
 
     let blk: int = p - 16;
     let hdr: int = load64(blk + 0);
@@ -265,6 +301,7 @@ fn tlsf_alloc_aligned(t: int, size: int, align: int) -> int {
     if (after <= aend) {
         store64(after + 8, aligned_blk);
     }
+    _tlsf_trim_tail(t, aligned_blk, rem_sz, _TLSF_PFREE_BIT, need_sz);
     return aligned_p;
 }
 

@@ -196,14 +196,74 @@ fn dec_sub(a: int, b: int, out: int) -> int {
     return _dec_add_signed(a, b, (nb != 0) ? 0 : 1, out);
 }
 
+priv fn _dec_u256_div10(w: int) -> int {
+    let rem: int = 0;
+    let mask32: int = 0xFFFFFFFF;
+    for (let i: int = 3; i >= 0; i -= 1) {
+        let limb: int = load64(w + i * 8);
+        let top: int = (rem << 32) | ((limb >>> 32) & mask32);
+        let qhi: int = top / 10;
+        rem = top - qhi * 10;
+        let bot: int = (rem << 32) | (limb & mask32);
+        let qlo: int = bot / 10;
+        rem = bot - qlo * 10;
+        store64(w + i * 8, (qhi << 32) | qlo);
+    }
+    return rem;
+}
+
 fn dec_mul(a: int, b: int, out: int) -> int {
     if (a == 0 || b == 0 || out == 0) { return -1; }
-    let ua: U128; ua.lo = load64(a + 0); ua.hi = load64(a + 8);
-    let ub: U128; ub.lo = load64(b + 0); ub.hi = load64(b + 8);
-    let ur: U128;
-    u128_mul(&ur, &ua, &ub);
+    let a0: int = load64(a + 0); let a1: int = load64(a + 8);
+    let b0: int = load64(b + 0); let b1: int = load64(b + 8);
+    let w: int[4];
+    let p00_lo: int = a0 * b0; let p00_hi: int = umulh(a0, b0);
+    let p01_lo: int = a0 * b1; let p01_hi: int = umulh(a0, b1);
+    let p10_lo: int = a1 * b0; let p10_hi: int = umulh(a1, b0);
+    let p11_lo: int = a1 * b1; let p11_hi: int = umulh(a1, b1);
+
+    w[0] = p00_lo;
+    let s1: int = p00_hi + p01_lo;
+    let c1: int = uadd_carry(p00_hi, p01_lo);
+    let s1b: int = s1 + p10_lo;
+    c1 = c1 + uadd_carry(s1, p10_lo);
+    w[1] = s1b;
+
+    let s2: int = p01_hi + p10_hi;
+    let c2: int = uadd_carry(p01_hi, p10_hi);
+    let s2b: int = s2 + p11_lo;
+    c2 = c2 + uadd_carry(s2, p11_lo);
+    let s2c: int = s2b + c1;
+    c2 = c2 + uadd_carry(s2b, c1);
+    w[2] = s2c;
+    w[3] = p11_hi + c2;
+
     let sc: int = load64(a + 16) + load64(b + 16);
-    if (sc > 28) { return -1; }
+    let last_rem: int = 0;
+    let sticky: int = 0;
+    let drops: int = 0;
+    while ((w[2] != 0 || w[3] != 0 || sc > 28) && sc > 0) {
+        if (drops > 0 && last_rem != 0) { sticky = 1; }
+        last_rem = _dec_u256_div10(w);
+        sc -= 1;
+        drops += 1;
+    }
+    if (w[2] != 0 || w[3] != 0 || sc > 28) { return -1; }
+    let ur: U128; ur.lo = w[0]; ur.hi = w[1];
+    if (drops > 0) {
+        let inc: int = 0;
+        if (last_rem > 5 || (last_rem == 5 && (sticky != 0 || (ur.lo & 1) != 0))) { inc = 1; }
+        if (inc != 0) {
+            let one: U128; one.lo = 1; one.hi = 0;
+            if (u128_add(&ur, &ur, &one) != 0) {
+                if (sc <= 0) { return -1; }
+                w[0] = ur.lo; w[1] = ur.hi; w[2] = 1; w[3] = 0;
+                _dec_u256_div10(w);
+                sc -= 1;
+                ur.lo = w[0]; ur.hi = w[1];
+            }
+        }
+    }
     let neg: int = (load64(a + 24) ^ load64(b + 24)) & 1;
     store64(out + 0, ur.lo);
     store64(out + 8, ur.hi);
@@ -255,7 +315,7 @@ fn dec_round(d: int, new_scale: int, mode: int, out: int) -> int {
     return 0;
 }
 
-// Divide `a / b` producing `scale` fractional digits with exact base-10 long division + rounding.
+// Divide `a / b` producing `scale` fractional digits with overflow-free base-10 long division + rounding.
 fn dec_div_round(a: int, b: int, scale: int, mode: int, out: int) -> int {
     if (a == 0 || b == 0 || out == 0 || scale < 0 || scale > 28) { return -1; }
     if (_dec_is_zero(b) != 0) { return -1; }
@@ -264,20 +324,11 @@ fn dec_div_round(a: int, b: int, scale: int, mode: int, out: int) -> int {
     if (_dec_align(a, b, &ua, &ub, sc_tmp) != 0) { return -1; }
     let neg: int = (load64(a + 24) ^ load64(b + 24)) & 1;
 
-    // Generate scale + 1 decimal digits via binary-assisted digit extraction (works reliably cleanly over U128)
-    // Shift ua up by (scale + 1) powers of 10? Wait: do long division in U128 bit-by-bit!
-    // First scale ua up cleanly by scale + 2 if it fits; else fallback via digit loop:
-    let extra: int = scale + 2;
-    let scaled: U128; scaled.lo = ua.lo; scaled.hi = ua.hi;
-    for (let i: int = 0; i < extra; i += 1) {
-        if (_dec_mul10_u128(&scaled) != 0) { return -1; }
-    }
-    // Unsigned 128-bit restoring division: scaled / ub -> q, rem
+    // 1) Integer quotient ua / ub and exact remainder rem in U128
     let q: U128; q.lo = 0; q.hi = 0;
     let rem: U128; rem.lo = 0; rem.hi = 0;
     for (let bit: int = 127; bit >= 0; bit -= 1) {
-        // rem = (rem << 1) | bit_at(scaled, bit)
-        let top_bit: int = (bit >= 64) ? ((scaled.hi >>> (bit - 64)) & 1) : ((scaled.lo >>> bit) & 1);
+        let top_bit: int = (bit >= 64) ? ((ua.hi >>> (bit - 64)) & 1) : ((ua.lo >>> bit) & 1);
         let c_lo: int = (rem.lo >>> 63) & 1;
         rem.hi = (rem.hi << 1) | c_lo;
         rem.lo = (rem.lo << 1) | top_bit;
@@ -287,15 +338,47 @@ fn dec_div_round(a: int, b: int, scale: int, mode: int, out: int) -> int {
             else { q.lo = q.lo | (1 << bit); }
         }
     }
+
+    // 2) Extract (scale + 2) fractional digits sequentially using 132-bit rem*10 - ub (no U128 overflow!)
+    let extra: int = scale + 2;
+    for (let dstep: int = 0; dstep < extra; dstep += 1) {
+        if (_dec_mul10_u128(&q) != 0) { return -1; }
+        // (r_top, rem) = rem * 10 = (rem << 3) + (rem << 1)
+        let r8_top: int = (rem.hi >>> 61) & 7;
+        let r8_hi: int = (rem.hi << 3) | ((rem.lo >>> 61) & 7);
+        let r8_lo: int = rem.lo << 3;
+        let r2_top: int = (rem.hi >>> 63) & 1;
+        let r2_hi: int = (rem.hi << 1) | ((rem.lo >>> 63) & 1);
+        let r2_lo: int = rem.lo << 1;
+
+        let nlo: int = r8_lo + r2_lo;
+        let c0: int = uadd_carry(r8_lo, r2_lo);
+        let nhi0: int = r8_hi + r2_hi;
+        let c1: int = uadd_carry(r8_hi, r2_hi);
+        let nhi: int = nhi0 + c0;
+        let c2: int = uadd_carry(nhi0, c0);
+        let r_top: int = r8_top + r2_top + c1 + c2;
+        rem.lo = nlo; rem.hi = nhi;
+
+        let dig: int = 0;
+        while (r_top != 0 || u128_cmp(&rem, &ub) >= 0) {
+            let brw: int = u128_sub(&rem, &rem, &ub);
+            r_top -= brw;
+            dig += 1;
+        }
+        let du: U128; du.lo = dig; du.hi = 0;
+        if (u128_add(&q, &q, &du) != 0) { return -1; }
+    }
+
     let tmp: int[4];
     tmp[0] = q.lo; tmp[1] = q.hi; tmp[2] = scale + 2; tmp[3] = neg;
-    // Note: if rem != 0, nudge least significant guard digit if 0 so sticky isn't lost on exact midpoint!
-    if ((rem.lo != 0 || rem.hi != 0) && (u128_divmod64(&rem, &q, 10) == 0)) {
+    let dummy: U128;
+    if ((rem.lo != 0 || rem.hi != 0) && (u128_divmod64(&dummy, &q, 10) == 0)) {
         let one: U128; one.lo = 1; one.hi = 0;
-        u128_add(&q, &q, &one);
+        if (u128_add(&q, &q, &one) != 0) { return -1; }
         tmp[0] = q.lo; tmp[1] = q.hi;
     }
-    return dec_round(&tmp, scale, mode, out);
+    return dec_round(tmp, scale, mode, out);
 }
 
 // ==================== Quantitative Finance ====================
