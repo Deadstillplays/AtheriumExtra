@@ -366,7 +366,7 @@ fn uiw_toast_active(slot: int) -> int {
     return load64(g_uiw_toasts + slot * 48 + 32);
 }
 
-fn uiw_toast_msg(slot: int) -> int {
+fn uiw_toast_msg(slot: int) -> str {
     if (!g_uiw_inited || slot < 0 || slot >= UIW_MAX_TOASTS) { return 0; }
     let sb: int = load64(g_uiw_toasts + slot * 48);
     if (sb == 0) { return 0; }

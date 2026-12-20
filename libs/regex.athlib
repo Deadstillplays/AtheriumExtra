@@ -507,7 +507,7 @@ fn regex_compile_buf(h: int, pat: int, plen: int) -> int {
     return prog;
 }
 
-fn regex_compile(h: int, pat: int) -> int {
+fn regex_compile(h: int, pat: str) -> int {
     if (pat == 0) { return 0; }
     return regex_compile_buf(h, pat, str_len(pat));
 }
@@ -698,7 +698,7 @@ fn regex_match_buf(pat: int, plen: int, txt: int, tlen: int) -> int {
 }
 
 // Anchored at start_off == 0
-fn regex_match_start(pat: int, txt: int) -> int {
+fn regex_match_start(pat: str, txt: str) -> int {
     if (pat == 0 || txt == 0) { return 0; }
     let prog: u8[5184];
     if (_rx_compile_into(prog, pat, str_len(pat)) != RX_OK) { return 0; }
@@ -706,7 +706,7 @@ fn regex_match_start(pat: int, txt: int) -> int {
 }
 
 // Anchored full-string match (entire text must match pat)
-fn regex_fullmatch(pat: int, txt: int) -> int {
+fn regex_fullmatch(pat: str, txt: str) -> int {
     if (pat == 0 || txt == 0) { return 0; }
     let prog: u8[5184];
     if (_rx_compile_into(prog, pat, str_len(pat)) != RX_OK) { return 0; }
@@ -717,17 +717,17 @@ fn regex_fullmatch(pat: int, txt: int) -> int {
 }
 
 // Find first match of pat inside str txt starting at start_off.
-fn regex_find_from(pat: int, txt: int, start_off: int, out_start: int, out_end: int) -> int {
+fn regex_find_from(pat: str, txt: str, start_off: int, out_start: int, out_end: int) -> int {
     if (pat == 0 || txt == 0) { return 0; }
     return regex_find_from_buf(pat, str_len(pat), txt, str_len(txt), start_off, out_start, out_end);
 }
 
-fn regex_find(pat: int, txt: int, out_start: int, out_end: int) -> int {
+fn regex_find(pat: str, txt: str, out_start: int, out_end: int) -> int {
     return regex_find_from(pat, txt, 0, out_start, out_end);
 }
 
 // Unanchored search (legacy compatible: returns 1 if found anywhere, 0 on miss or syntax error)
-fn regex_match(pat: int, txt: int) -> int {
+fn regex_match(pat: str, txt: str) -> int {
     return regex_find_from(pat, txt, 0, 0, 0);
 }
 
@@ -748,9 +748,9 @@ fn regex_count_buf(pat: int, plen: int, txt: int, tlen: int) -> int {
     return cnt;
 }
 
-fn regex_count(h: int, pat: int, txt: int) -> int {
+fn regex_count(h: int, pat: str, txt: str) -> int {
     h;
-    if (pat <= 0 || txt <= 0) { return 0; }
+    if (pat == 0 || txt == 0) { return 0; }
     return regex_count_buf(pat, str_len(pat), txt, str_len(txt));
 }
 
@@ -791,7 +791,7 @@ fn regex_replace_all_buf(h: int, pat: int, plen: int, txt: int, tlen: int, repl:
     return sb;
 }
 
-fn regex_replace_all(h: int, pat: int, txt: int, repl: int) -> int {
-    if (h == 0 || pat <= 0 || txt <= 0 || repl <= 0) { return 0; }
+fn regex_replace_all(h: int, pat: str, txt: str, repl: str) -> int {
+    if (h == 0 || pat == 0 || txt == 0 || repl == 0) { return 0; }
     return regex_replace_all_buf(h, pat, str_len(pat), txt, str_len(txt), repl, str_len(repl));
 }

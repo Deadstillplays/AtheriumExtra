@@ -418,7 +418,7 @@ fn http_cookie_get(h: int, raw: int, raw_len: int, cookie_name: int) -> int {
     if (h == 0 || cookie_name == 0) { return 0; }
     let hdr: int = http_header_get(h, raw, raw_len, str_addr("Cookie"));
     if (hdr == 0) { return 0; }
-    let cs: int = sb_str(hdr);
+    let cs: int = str_addr(sb_str(hdr));
     let clen: int = sb_len(hdr);
     let nlen: int = str_len(cookie_name);
     let pos: int = 0;

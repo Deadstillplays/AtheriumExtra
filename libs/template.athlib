@@ -46,7 +46,7 @@ fn tpl_free(h: int, ctx: int) {
 
 fn _tpl_eq(sb: int, p: int, l: int) -> int {
     if (sb_len(sb) != l) { return 0; }
-    let sp: int = sb_str(sb);
+    let sp: int = str_addr(sb_str(sb));
     for (let i: int = 0; i < l; i += 1) {
         if (load8(sp + i) != load8(p + i)) { return 0; }
     }

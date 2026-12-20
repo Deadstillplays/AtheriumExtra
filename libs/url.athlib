@@ -214,12 +214,12 @@ fn url_free(h: int, u: int) {
     heap_free(h, u);
 }
 
-fn url_scheme(u: int) -> int   { return sb_str(load64(u)); }
-fn url_host(u: int) -> int     { return sb_str(load64(u + 8)); }
+fn url_scheme(u: int) -> str   { return sb_str(load64(u)); }
+fn url_host(u: int) -> str     { return sb_str(load64(u + 8)); }
 fn url_port(u: int) -> int     { return load64(u + 16); }
-fn url_path(u: int) -> int     { return sb_str(load64(u + 24)); }
-fn url_query(u: int) -> int    { return sb_str(load64(u + 32)); }
-fn url_fragment(u: int) -> int { return sb_str(load64(u + 40)); }
+fn url_path(u: int) -> str     { return sb_str(load64(u + 24)); }
+fn url_query(u: int) -> str    { return sb_str(load64(u + 32)); }
+fn url_fragment(u: int) -> str { return sb_str(load64(u + 40)); }
 
 // Extract URL-decoded query parameter by name into out_sb. Returns 1 if found, 0 otherwise.
 fn url_query_get(h: int, query_ptr: int, qlen: int, key: str, out_sb: int) -> int {

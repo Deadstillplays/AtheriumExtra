@@ -23,7 +23,7 @@ fn _toml_ws(c: int) -> int { return (c == 32 || c == 9 || c == 13) ? 1 : 0; }
 
 fn _toml_sb_eq(sb: int, s: int, sl: int) -> int {
     if (sb_len(sb) != sl) { return 0; }
-    let p: int = sb_str(sb);
+    let p: int = str_addr(sb_str(sb));
     for (let i: int = 0; i < sl; i += 1) {
         if (load8(p + i) != load8(s + i)) { return 0; }
     }
@@ -72,7 +72,7 @@ fn _toml_put(h: int, doc: int, full_k: int, ty: int, iv: int, sv_sb: int) {
     let ta: int = load64(doc + 24);
     let ia: int = load64(doc + 32);
     let sa: int = load64(doc + 40);
-    let fk_p: int = sb_str(full_k);
+    let fk_p: int = str_addr(sb_str(full_k));
     let fk_l: int = sb_len(full_k);
     for (let i: int = 0; i < n; i += 1) {
         if (_toml_sb_eq(load64(ka + i * 8), fk_p, fk_l) != 0) {
@@ -341,7 +341,7 @@ fn toml_array_get(h: int, doc: int, full_key: str, elem_idx: int, out_sb: int) -
     let cnt: int = load64(load64(doc + 32) + idx * 8);
     if (elem_idx < 0 || elem_idx >= cnt) { return 0; }
     let ssb: int = load64(load64(doc + 40) + idx * 8);
-    let p: int = sb_str(ssb);
+    let p: int = str_addr(sb_str(ssb));
     let l: int = sb_len(ssb);
     let cur: int = 0;
     let start: int = 0;
