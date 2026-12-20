@@ -1,0 +1,571 @@
+// deflate.athlib — Pure-Atherium RFC 1951 DEFLATE + RFC 1950 zlib + RFC 1952 gzip Codec
+// Supports Stored (BTYPE=0), Fixed Huffman (BTYPE=1), Dynamic Huffman (BTYPE=2) decompression,
+// and Stored + Fixed-Huffman LZ77 compression with CRC32 & Adler-32 integrity checks.
+
+const DEF_OK             = 0;
+const DEF_ERR_ARGS       = -1;
+const DEF_ERR_EOF        = -2;
+const DEF_ERR_DATA       = -3;
+const DEF_ERR_CAP        = -4;
+const DEF_ERR_CHECKSUM   = -5;
+
+const _DEF_LEN_BASE: int[29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+];
+const _DEF_LEN_EXT: int[29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+];
+const _DEF_DIST_BASE: int[30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+];
+const _DEF_DIST_EXT: int[30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+];
+const _DEF_CLEN_ORDER: int[19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+];
+
+fn deflate_crc32(ptr: int, len: int) -> int {
+    if len <= 0 || ptr == 0 { return 0; }
+    let crc: int = 0xFFFFFFFF;
+    for (let i: int = 0; i < len; i += 1) {
+        crc = crc ^ (load8(ptr + i) & 255);
+        for (let b: int = 0; b < 8; b += 1) {
+            if (crc & 1) != 0 { crc = (crc >>> 1) ^ 0xEDB88320; }
+            else { crc = crc >>> 1; }
+        }
+    }
+    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+}
+
+fn deflate_adler32(ptr: int, len: int) -> int {
+    let a: int = 1;
+    let b: int = 0;
+    for (let i: int = 0; i < len; i += 1) {
+        a = (a + (load8(ptr + i) & 255)) % 65521;
+        b = (b + a) % 65521;
+    }
+    return ((b << 16) | a) & 0xFFFFFFFF;
+}
+
+// -------------------- Bit Stream (LSB-first) ------------------------------
+
+struct _DefBits {
+    buf: int,
+    pos: int,
+    len: int,
+    bitbuf: int,
+    bitcnt: int
+}
+
+fn _def_bits_need(bs: *_DefBits, n: int) -> int {
+    let val: int = bs.bitbuf;
+    let cnt: int = bs.bitcnt;
+    while cnt < n {
+        if bs.pos >= bs.len { return -1; }
+        val = val | ((load8(bs.buf + bs.pos) & 255) << cnt);
+        bs.pos += 1;
+        cnt += 8;
+    }
+    bs.bitbuf = val;
+    bs.bitcnt = cnt;
+    return 0;
+}
+
+fn _def_bits_read(bs: *_DefBits, n: int) -> int {
+    if n == 0 { return 0; }
+    if _def_bits_need(bs, n) != 0 { return -1; }
+    let mask: int = (1 << n) - 1;
+    let res: int = bs.bitbuf & mask;
+    bs.bitbuf = bs.bitbuf >>> n;
+    bs.bitcnt -= n;
+    return res;
+}
+
+fn _def_bits_align(bs: *_DefBits) {
+    let drop: int = bs.bitcnt & 7;
+    bs.bitbuf = bs.bitbuf >>> drop;
+    bs.bitcnt -= drop;
+    // Note: bitcnt may still hold whole bytes in bitbuf; rewind pos for unread full bytes
+    while bs.bitcnt >= 8 {
+        bs.bitcnt -= 8;
+        bs.pos -= 1;
+    }
+    bs.bitbuf = 0;
+    bs.bitcnt = 0;
+}
+
+// -------------------- Canonical Huffman Table (768 bytes) -----------------
+// Layout: +0..31 count[0..15] (16 x u16), +32..671 sym[0..319] (320 x u16)
+
+fn _def_build_huff(tbl: int, lens_u16: int, n_syms: int) -> int {
+    for (let i: int = 0; i <= 15; i += 1) { store16(tbl + i * 2, 0); }
+    for (let s: int = 0; s < n_syms; s += 1) {
+        let l: int = load16(lens_u16 + s * 2) & 0xFFFF;
+        if l > 15 { return DEF_ERR_DATA; }
+        store16(tbl + l * 2, (load16(tbl + l * 2) & 0xFFFF) + 1);
+    }
+    if (load16(tbl + 0) & 0xFFFF) == n_syms { return 0; }
+    let left: int = 1;
+    for (let l: int = 1; l <= 15; l += 1) {
+        left = left << 1;
+        left -= load16(tbl + l * 2) & 0xFFFF;
+        if left < 0 { return DEF_ERR_DATA; }
+    }
+    let offs: u8[32];
+    let op: int = offs;
+    store16(op + 2, 0);
+    for (let l: int = 1; l < 15; l += 1) {
+        store16(op + (l + 1) * 2, (load16(op + l * 2) & 0xFFFF) + (load16(tbl + l * 2) & 0xFFFF));
+    }
+    for (let s: int = 0; s < n_syms; s += 1) {
+        let l: int = load16(lens_u16 + s * 2) & 0xFFFF;
+        if l != 0 {
+            let dst_idx: int = load16(op + l * 2) & 0xFFFF;
+            store16(op + l * 2, dst_idx + 1);
+            store16(tbl + 32 + dst_idx * 2, s);
+        }
+    }
+    return 0;
+}
+
+fn _def_decode_sym(bs: *_DefBits, tbl: int) -> int {
+    let code: int = 0;
+    let first: int = 0;
+    let index: int = 0;
+    for (let l: int = 1; l <= 15; l += 1) {
+        let b: int = _def_bits_read(bs, 1);
+        if b < 0 { return -1; }
+        code = code | b;
+        let cnt: int = load16(tbl + l * 2) & 0xFFFF;
+        if code - cnt < first {
+            return load16(tbl + 32 + (index + (code - first)) * 2) & 0xFFFF;
+        }
+        index += cnt;
+        first += cnt;
+        first = first << 1;
+        code = code << 1;
+    }
+    return -1;
+}
+
+fn _def_decode_codes(bs: *_DefBits, lencode: int, distcode: int,
+                     out: int, out_cap: int, out_pos_ptr: int) -> int {
+    let opos: int = load64(out_pos_ptr);
+    while 1 {
+        let sym: int = _def_decode_sym(bs, lencode);
+        if sym < 0 { return DEF_ERR_DATA; }
+        if sym < 256 {
+            if opos >= out_cap { return DEF_ERR_CAP; }
+            store8(out + opos, sym);
+            opos += 1;
+        } else if sym == 256 {
+            store64(out_pos_ptr, opos);
+            return DEF_OK;
+        } else {
+            let lidx: int = sym - 257;
+            if lidx < 0 || lidx >= 29 { return DEF_ERR_DATA; }
+            let mlen: int = _DEF_LEN_BASE[lidx];
+            let lext: int = _DEF_LEN_EXT[lidx];
+            if lext > 0 {
+                let eb: int = _def_bits_read(bs, lext);
+                if eb < 0 { return DEF_ERR_EOF; }
+                mlen += eb;
+            }
+            let dsym: int = _def_decode_sym(bs, distcode);
+            if dsym < 0 || dsym >= 30 { return DEF_ERR_DATA; }
+            let dist: int = _DEF_DIST_BASE[dsym];
+            let dext: int = _DEF_DIST_EXT[dsym];
+            if dext > 0 {
+                let db: int = _def_bits_read(bs, dext);
+                if db < 0 { return DEF_ERR_EOF; }
+                dist += db;
+            }
+            if dist <= 0 || dist > opos || mlen > out_cap - opos { return DEF_ERR_CAP; }
+            for (let k: int = 0; k < mlen; k += 1) {
+                store8(out + opos, load8(out + opos - dist));
+                opos += 1;
+            }
+        }
+    }
+    return DEF_OK;
+}
+
+fn _def_build_fixed(lencode: int, distcode: int, lens: int) {
+    for (let i: int = 0;   i < 144; i += 1) { store16(lens + i * 2, 8); }
+    for (let i: int = 144; i < 256; i += 1) { store16(lens + i * 2, 9); }
+    for (let i: int = 256; i < 280; i += 1) { store16(lens + i * 2, 7); }
+    for (let i: int = 280; i < 288; i += 1) { store16(lens + i * 2, 8); }
+    _def_build_huff(lencode, lens, 288);
+    for (let i: int = 0; i < 30; i += 1) { store16(lens + i * 2, 5); }
+    _def_build_huff(distcode, lens, 30);
+}
+
+fn _def_decode_dynamic(bs: *_DefBits, lencode: int, distcode: int, lens: int) -> int {
+    let hlit_r: int = _def_bits_read(bs, 5);
+    let hdist_r: int = _def_bits_read(bs, 5);
+    let hclen_r: int = _def_bits_read(bs, 4);
+    if hlit_r < 0 || hdist_r < 0 || hclen_r < 0 { return DEF_ERR_EOF; }
+    let nlen: int = hlit_r + 257;
+    let ndist: int = hdist_r + 1;
+    let ncode: int = hclen_r + 4;
+    if nlen > 286 || ndist > 30 { return DEF_ERR_DATA; }
+    for (let i: int = 0; i < 19; i += 1) { store16(lens + i * 2, 0); }
+    for (let i: int = 0; i < ncode; i += 1) {
+        let b: int = _def_bits_read(bs, 3);
+        if b < 0 { return DEF_ERR_EOF; }
+        store16(lens + _DEF_CLEN_ORDER[i] * 2, b);
+    }
+    if _def_build_huff(lencode, lens, 19) != 0 { return DEF_ERR_DATA; }
+    let idx: int = 0;
+    let total: int = nlen + ndist;
+    while idx < total {
+        let sym: int = _def_decode_sym(bs, lencode);
+        if sym < 0 { return DEF_ERR_DATA; }
+        if sym < 16 {
+            store16(lens + idx * 2, sym);
+            idx += 1;
+        } else {
+            let rep_val: int = 0;
+            let len_rep: int = 0;
+            if sym == 16 {
+                if idx == 0 { return DEF_ERR_DATA; }
+                rep_val = load16(lens + (idx - 1) * 2) & 0xFFFF;
+                let eb: int = _def_bits_read(bs, 2);
+                if eb < 0 { return DEF_ERR_EOF; }
+                len_rep = 3 + eb;
+            } else if sym == 17 {
+                let eb: int = _def_bits_read(bs, 3);
+                if eb < 0 { return DEF_ERR_EOF; }
+                len_rep = 3 + eb;
+            } else if sym == 18 {
+                let eb: int = _def_bits_read(bs, 7);
+                if eb < 0 { return DEF_ERR_EOF; }
+                len_rep = 11 + eb;
+            } else {
+                return DEF_ERR_DATA;
+            }
+            if idx + len_rep > total { return DEF_ERR_DATA; }
+            for (let k: int = 0; k < len_rep; k += 1) {
+                store16(lens + idx * 2, rep_val);
+                idx += 1;
+            }
+        }
+    }
+    if (load16(lens + 256 * 2) & 0xFFFF) == 0 { return DEF_ERR_DATA; }
+    if _def_build_huff(lencode, lens, nlen) != 0 { return DEF_ERR_DATA; }
+    if _def_build_huff(distcode, lens + nlen * 2, ndist) != 0 { return DEF_ERR_DATA; }
+    return DEF_OK;
+}
+
+// Decompress raw RFC 1951 DEFLATE stream.
+// Returns decompressed length (>=0) or <0 error code. If `out_consumed` != 0, stores bytes consumed.
+fn deflate_decompress_ex(in_ptr: int, in_len: int, out_ptr: int, out_cap: int, out_consumed: int) -> int {
+    if in_ptr == 0 || out_ptr == 0 || in_len <= 0 || out_cap < 0 { return DEF_ERR_ARGS; }
+    let bs: _DefBits;
+    bs.buf = in_ptr;
+    bs.pos = 0;
+    bs.len = in_len;
+    bs.bitbuf = 0;
+    bs.bitcnt = 0;
+
+    let lencode: u8[768];
+    let distcode: u8[768];
+    let lens: u8[640];
+    let opos_hold: u8[8];
+    let lcp: int = lencode;
+    let dcp: int = distcode;
+    let lp: int = lens;
+    let opp: int = opos_hold;
+    store64(opp, 0);
+
+    let last: int = 0;
+    while last == 0 {
+        last = _def_bits_read(&bs, 1);
+        let btype: int = _def_bits_read(&bs, 2);
+        if last < 0 || btype < 0 { return DEF_ERR_EOF; }
+        if btype == 0 {
+            _def_bits_align(&bs);
+            if bs.pos + 4 > bs.len { return DEF_ERR_EOF; }
+            let blen: int = (load8(bs.buf + bs.pos) & 255) | ((load8(bs.buf + bs.pos + 1) & 255) << 8);
+            let nlen: int = (load8(bs.buf + bs.pos + 2) & 255) | ((load8(bs.buf + bs.pos + 3) & 255) << 8);
+            bs.pos += 4;
+            if ((blen ^ nlen) & 0xFFFF) != 0xFFFF { return DEF_ERR_DATA; }
+            if bs.pos + blen > bs.len { return DEF_ERR_EOF; }
+            let opos: int = load64(opp);
+            if blen > out_cap - opos { return DEF_ERR_CAP; }
+            if blen > 0 { mem_copy(out_ptr + opos, bs.buf + bs.pos, blen); }
+            bs.pos += blen;
+            store64(opp, opos + blen);
+        } else if btype == 1 {
+            _def_build_fixed(lcp, dcp, lp);
+            let rc: int = _def_decode_codes(&bs, lcp, dcp, out_ptr, out_cap, opp);
+            if rc != 0 { return rc; }
+        } else if btype == 2 {
+            let rc: int = _def_decode_dynamic(&bs, lcp, dcp, lp);
+            if rc != 0 { return rc; }
+            rc = _def_decode_codes(&bs, lcp, dcp, out_ptr, out_cap, opp);
+            if rc != 0 { return rc; }
+        } else {
+            return DEF_ERR_DATA;
+        }
+    }
+    _def_bits_align(&bs);
+    if out_consumed != 0 { store64(out_consumed, bs.pos); }
+    return load64(opp);
+}
+
+fn deflate_decompress(in_ptr: int, in_len: int, out_ptr: int, out_cap: int) -> int {
+    return deflate_decompress_ex(in_ptr, in_len, out_ptr, out_cap, 0);
+}
+
+// -------------------- Encoder (Fixed Huffman + LZ77 & Stored) -------------
+
+struct _DefWr {
+    buf: int,
+    pos: int,
+    cap: int,
+    bitbuf: int,
+    bitcnt: int,
+    err: int
+}
+
+fn _def_wr_bits(w: *_DefWr, val: int, nbits: int) {
+    if w.err != 0 { return; }
+    w.bitbuf = w.bitbuf | ((val & ((1 << nbits) - 1)) << w.bitcnt);
+    w.bitcnt += nbits;
+    while w.bitcnt >= 8 {
+        if w.pos >= w.cap { w.err = 1; return; }
+        store8(w.buf + w.pos, w.bitbuf & 255);
+        w.pos += 1;
+        w.bitbuf = w.bitbuf >>> 8;
+        w.bitcnt -= 8;
+    }
+}
+
+fn _def_rev_bits(v: int, n: int) -> int {
+    let r: int = 0;
+    for (let i: int = 0; i < n; i += 1) {
+        r = (r << 1) | ((v >>> i) & 1);
+    }
+    return r;
+}
+
+fn _def_wr_fixed_lit(w: *_DefWr, sym: int) {
+    if sym <= 143 {
+        _def_wr_bits(w, _def_rev_bits(48 + sym, 8), 8);
+    } else if sym <= 255 {
+        _def_wr_bits(w, _def_rev_bits(400 + (sym - 144), 9), 9);
+    } else if sym <= 279 {
+        _def_wr_bits(w, _def_rev_bits(sym - 256, 7), 7);
+    } else {
+        _def_wr_bits(w, _def_rev_bits(192 + (sym - 280), 8), 8);
+    }
+}
+
+fn _def_len_code_emit(w: *_DefWr, mlen: int) {
+    for (let i: int = 0; i < 29; i += 1) {
+        let base: int = _DEF_LEN_BASE[i];
+        let ext: int = _DEF_LEN_EXT[i];
+        let lim: int = base + (1 << ext) - 1;
+        if i == 28 { lim = 258; }
+        if mlen >= base && mlen <= lim {
+            _def_wr_fixed_lit(w, 257 + i);
+            if ext > 0 { _def_wr_bits(w, mlen - base, ext); }
+            return;
+        }
+    }
+}
+
+fn _def_dist_code_emit(w: *_DefWr, dist: int) {
+    for (let i: int = 0; i < 30; i += 1) {
+        let base: int = _DEF_DIST_BASE[i];
+        let ext: int = _DEF_DIST_EXT[i];
+        let lim: int = base + (1 << ext) - 1;
+        if dist >= base && dist <= lim {
+            _def_wr_bits(w, _def_rev_bits(i, 5), 5);
+            if ext > 0 { _def_wr_bits(w, dist - base, ext); }
+            return;
+        }
+    }
+}
+
+// Compress src[0..slen) to raw RFC 1951 DEFLATE stream (level 0=stored, >=1=fixed LZ77).
+fn deflate_compress(src: int, slen: int, dst: int, dcap: int, level: int) -> int {
+    if dst == 0 || slen < 0 || dcap < 5 || (slen > 0 && src == 0) { return DEF_ERR_ARGS; }
+    if level <= 0 {
+        let spos: int = 0;
+        let dpos: int = 0;
+        while 1 {
+            let rem: int = slen - spos;
+            let chk: int = rem > 65535 ? 65535 : rem;
+            let bfin: int = (spos + chk >= slen) ? 1 : 0;
+            if 5 + chk > dcap - dpos { return DEF_ERR_CAP; }
+            store8(dst + dpos + 0, bfin); // BTYPE=0
+            store8(dst + dpos + 1, chk & 255);
+            store8(dst + dpos + 2, (chk >>> 8) & 255);
+            let nchk: int = (~chk) & 0xFFFF;
+            store8(dst + dpos + 3, nchk & 255);
+            store8(dst + dpos + 4, (nchk >>> 8) & 255);
+            if chk > 0 { mem_copy(dst + dpos + 5, src + spos, chk); }
+            spos += chk;
+            dpos += 5 + chk;
+            if bfin != 0 { break; }
+        }
+        return dpos;
+    }
+
+    let w: _DefWr;
+    w.buf = dst; w.pos = 0; w.cap = dcap; w.bitbuf = 0; w.bitcnt = 0; w.err = 0;
+    _def_wr_bits(&w, 1, 1); // BFINAL = 1
+    _def_wr_bits(&w, 1, 2); // BTYPE = 01 (fixed Huffman)
+
+    // Stack-allocated 1024-entry hash table (4KiB) for 32KiB window LZ77
+    let htab: u8[4096];
+    let hp: int = htab;
+    for (let i: int = 0; i < 1024; i += 1) { store32(hp + i * 4, 0xFFFFFFFF); }
+
+    let i: int = 0;
+    while i < slen && w.err == 0 {
+        let best_len: int = 0;
+        let best_dist: int = 0;
+        if i + 3 <= slen {
+            let v3: int = (load8(src + i) & 255) | ((load8(src + i + 1) & 255) << 8) | ((load8(src + i + 2) & 255) << 16);
+            let hidx: int = ((v3 * 2654435761) >>> 22) & 1023;
+            let cand: int = load32(hp + hidx * 4);
+            store32(hp + hidx * 4, i);
+            if (cand & 0x80000000) == 0 && cand < i && (i - cand) <= 32768 {
+                let maxl: int = slen - i;
+                if maxl > 258 { maxl = 258; }
+                let mlen: int = 0;
+                while mlen < maxl && load8(src + cand + mlen) == load8(src + i + mlen) {
+                    mlen += 1;
+                }
+                if mlen >= 3 {
+                    best_len = mlen;
+                    best_dist = i - cand;
+                }
+            }
+        }
+        if best_len >= 3 {
+            _def_len_code_emit(&w, best_len);
+            _def_dist_code_emit(&w, best_dist);
+            i += best_len;
+        } else {
+            _def_wr_fixed_lit(&w, load8(src + i) & 255);
+            i += 1;
+        }
+    }
+    _def_wr_fixed_lit(&w, 256); // EOB
+    if w.bitcnt > 0 {
+        if w.pos >= w.cap { return DEF_ERR_CAP; }
+        store8(w.buf + w.pos, w.bitbuf & 255);
+        w.pos += 1;
+    }
+    if w.err != 0 { return DEF_ERR_CAP; }
+    return w.pos;
+}
+
+// -------------------- RFC 1950 zlib & RFC 1952 gzip Wrappers --------------
+
+fn zlib_compress(src: int, slen: int, dst: int, dcap: int) -> int {
+    if dst == 0 || slen < 0 || dcap < 11 { return DEF_ERR_ARGS; }
+    // CMF=0x78 (Deflate 32KiB), FLG=0x9C (level 2, FCHECK: (0x789C % 31 == 0))
+    store8(dst + 0, 0x78);
+    store8(dst + 1, 0x9C);
+    let n: int = deflate_compress(src, slen, dst + 2, dcap - 6, 1);
+    if n < 0 { return n; }
+    let ad: int = deflate_adler32(src, slen);
+    let off: int = 2 + n;
+    store8(dst + off + 0, (ad >>> 24) & 255);
+    store8(dst + off + 1, (ad >>> 16) & 255);
+    store8(dst + off + 2, (ad >>> 8) & 255);
+    store8(dst + off + 3, ad & 255);
+    return off + 4;
+}
+
+fn zlib_decompress(src: int, slen: int, dst: int, dcap: int) -> int {
+    if src == 0 || dst == 0 || slen < 6 || dcap < 0 { return DEF_ERR_ARGS; }
+    let cmf: int = load8(src + 0) & 255;
+    let flg: int = load8(src + 1) & 255;
+    if (cmf & 0x0F) != 8 || (cmf >>> 4) > 7 { return DEF_ERR_DATA; }
+    if (((cmf << 8) | flg) % 31) != 0 { return DEF_ERR_DATA; }
+    if (flg & 0x20) != 0 { return DEF_ERR_DATA; } // FDICT unsupported
+    let c_hold: u8[8];
+    let cp: int = c_hold;
+    let dlen: int = deflate_decompress_ex(src + 2, slen - 6, dst, dcap, cp);
+    if dlen < 0 { return dlen; }
+    let aoff: int = 2 + load64(cp);
+    if aoff + 4 > slen { return DEF_ERR_EOF; }
+    let expect_ad: int = ((load8(src + aoff) & 255) << 24) | ((load8(src + aoff + 1) & 255) << 16) |
+                         ((load8(src + aoff + 2) & 255) << 8) | (load8(src + aoff + 3) & 255);
+    if deflate_adler32(dst, dlen) != expect_ad { return DEF_ERR_CHECKSUM; }
+    return dlen;
+}
+
+fn gzip_compress(src: int, slen: int, dst: int, dcap: int) -> int {
+    if dst == 0 || slen < 0 || dcap < 18 { return DEF_ERR_ARGS; }
+    store8(dst + 0, 0x1F); store8(dst + 1, 0x8B); store8(dst + 2, 8);
+    store8(dst + 3, 0);    store32(dst + 4, 0);
+    store8(dst + 8, 0);    store8(dst + 9, 255);
+    let n: int = deflate_compress(src, slen, dst + 10, dcap - 18, 1);
+    if n < 0 { return n; }
+    let crc: int = deflate_crc32(src, slen);
+    let off: int = 10 + n;
+    store8(dst + off + 0, crc & 255);
+    store8(dst + off + 1, (crc >>> 8) & 255);
+    store8(dst + off + 2, (crc >>> 16) & 255);
+    store8(dst + off + 3, (crc >>> 24) & 255);
+    store8(dst + off + 4, slen & 255);
+    store8(dst + off + 5, (slen >>> 8) & 255);
+    store8(dst + off + 6, (slen >>> 16) & 255);
+    store8(dst + off + 7, (slen >>> 24) & 255);
+    return off + 8;
+}
+
+fn gzip_decompress(src: int, slen: int, dst: int, dcap: int) -> int {
+    if src == 0 || dst == 0 || slen < 18 || dcap < 0 { return DEF_ERR_ARGS; }
+    if (load8(src + 0) & 255) != 0x1F || (load8(src + 1) & 255) != 0x8B || (load8(src + 2) & 255) != 8 {
+        return DEF_ERR_DATA;
+    }
+    let flg: int = load8(src + 3) & 255;
+    let pos: int = 10;
+    if (flg & 0x04) != 0 {
+        if pos + 2 > slen { return DEF_ERR_EOF; }
+        let xlen: int = (load8(src + pos) & 255) | ((load8(src + pos + 1) & 255) << 8);
+        pos += 2;
+        if xlen > slen - pos { return DEF_ERR_EOF; }
+        pos += xlen;
+    }
+    if (flg & 0x08) != 0 {
+        while pos < slen && load8(src + pos) != 0 { pos += 1; }
+        if pos >= slen { return DEF_ERR_EOF; }
+        pos += 1;
+    }
+    if (flg & 0x10) != 0 {
+        while pos < slen && load8(src + pos) != 0 { pos += 1; }
+        if pos >= slen { return DEF_ERR_EOF; }
+        pos += 1;
+    }
+    if (flg & 0x02) != 0 {
+        if pos + 2 > slen { return DEF_ERR_EOF; }
+        pos += 2;
+    }
+    if pos + 8 > slen { return DEF_ERR_EOF; }
+    let c_hold: u8[8];
+    let cp: int = c_hold;
+    let dlen: int = deflate_decompress_ex(src + pos, slen - pos - 8, dst, dcap, cp);
+    if dlen < 0 { return dlen; }
+    let toff: int = pos + load64(cp);
+    if toff + 8 > slen { return DEF_ERR_EOF; }
+    let crc: int = (load8(src + toff) & 255) | ((load8(src + toff + 1) & 255) << 8) |
+                   ((load8(src + toff + 2) & 255) << 16) | ((load8(src + toff + 3) & 255) << 24);
+    let isz: int = (load8(src + toff + 4) & 255) | ((load8(src + toff + 5) & 255) << 8) |
+                   ((load8(src + toff + 6) & 255) << 16) | ((load8(src + toff + 7) & 255) << 24);
+    if deflate_crc32(dst, dlen) != crc || (dlen & 0xFFFFFFFF) != isz { return DEF_ERR_CHECKSUM; }
+    return dlen;
+}

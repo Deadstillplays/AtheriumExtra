@@ -1,0 +1,344 @@
+// crypto_aead.athlib — Pure-Atherium RFC 8439 ChaCha20-Poly1305 AEAD + Poly1305 + RFC 5869 HKDF-SHA256
+// Zero heap allocation, constant-time tag verification, 4-engine & WATH bit-exact.
+
+use crypto;
+
+// Poly1305 streaming context (144 bytes):
+//   +0..39   r[0..4]   (5 x 26-bit limbs)
+//   +40..79  s_r[1..4] (r[1..4] * 5, plus pad at +72)
+//   +80..119 h[0..4]   (accumulator 5 x 26-bit limbs)
+//   +120..127 pad[0..1] (16-byte one-time pad s split into two 64-bit little-endian/32-bit words: 4 x u32 at +120..+135? Use 160 bytes)
+// Layout (160 bytes):
+//   +0..39   r[0..4]
+//   +40..71  sr[0..3]  (r[1..4] * 5)
+//   +72..111 h[0..4]
+//   +112..127 pad[0..15] (16 bytes s)
+//   +128..143 buf[0..15]
+//   +144     buf_len (int)
+const POLY1305_CTX_SIZE: int = 160;
+
+fn _poly_block(ctx: int, blk: int, is_final_partial: int) {
+    let r0: int = load64(ctx + 0);
+    let r1: int = load64(ctx + 8);
+    let r2: int = load64(ctx + 16);
+    let r3: int = load64(ctx + 24);
+    let r4: int = load64(ctx + 32);
+
+    let s1: int = load64(ctx + 40);
+    let s2: int = load64(ctx + 48);
+    let s3: int = load64(ctx + 56);
+    let s4: int = load64(ctx + 64);
+
+    let h0: int = load64(ctx + 72);
+    let h1: int = load64(ctx + 80);
+    let h2: int = load64(ctx + 88);
+    let h3: int = load64(ctx + 96);
+    let h4: int = load64(ctx + 104);
+
+    let w0: int = load32(blk + 0);
+    let w3: int = load32(blk + 3);
+    let w6: int = load32(blk + 6);
+    let w9: int = load32(blk + 9);
+    let w12: int = load32(blk + 12);
+
+    let hibit: int = is_final_partial != 0 ? 0 : (1 << 24);
+    h0 += w0 & 0x3FFFFFF;
+    h1 += (w3 >>> 2) & 0x3FFFFFF;
+    h2 += (w6 >>> 4) & 0x3FFFFFF;
+    h3 += (w9 >>> 6) & 0x3FFFFFF;
+    h4 += (w12 >>> 8) | hibit;
+
+    let d0: int = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+    let d1: int = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+    let d2: int = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+    let d3: int = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+    let d4: int = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+
+    let c: int = d0 >>> 26; h0 = d0 & 0x3FFFFFF; d1 += c;
+    c = d1 >>> 26; h1 = d1 & 0x3FFFFFF; d2 += c;
+    c = d2 >>> 26; h2 = d2 & 0x3FFFFFF; d3 += c;
+    c = d3 >>> 26; h3 = d3 & 0x3FFFFFF; d4 += c;
+    c = d4 >>> 26; h4 = d4 & 0x3FFFFFF; h0 += c * 5;
+    c = h0 >>> 26; h0 = h0 & 0x3FFFFFF; h1 += c;
+
+    store64(ctx + 72, h0);
+    store64(ctx + 80, h1);
+    store64(ctx + 88, h2);
+    store64(ctx + 96, h3);
+    store64(ctx + 104, h4);
+}
+
+fn poly1305_init(ctx: int, key32: int) {
+    let rk: u8[16];
+    let rp: int = rk;
+    mem_copy(rp, key32, 16);
+    store8(rp + 3,  load8(rp + 3) & 15);
+    store8(rp + 7,  load8(rp + 7) & 15);
+    store8(rp + 11, load8(rp + 11) & 15);
+    store8(rp + 15, load8(rp + 15) & 15);
+    store8(rp + 4,  load8(rp + 4) & 252);
+    store8(rp + 8,  load8(rp + 8) & 252);
+    store8(rp + 12, load8(rp + 12) & 252);
+
+    let r0: int = load32(rp + 0) & 0x3FFFFFF;
+    let r1: int = (load32(rp + 3) >>> 2) & 0x3FFFFFF;
+    let r2: int = (load32(rp + 6) >>> 4) & 0x3FFFFFF;
+    let r3: int = (load32(rp + 9) >>> 6) & 0x3FFFFFF;
+    let r4: int = (load32(rp + 12) >>> 8) & 0x3FFFFFF;
+
+    store64(ctx + 0, r0);
+    store64(ctx + 8, r1);
+    store64(ctx + 16, r2);
+    store64(ctx + 24, r3);
+    store64(ctx + 32, r4);
+    store64(ctx + 40, r1 * 5);
+    store64(ctx + 48, r2 * 5);
+    store64(ctx + 56, r3 * 5);
+    store64(ctx + 64, r4 * 5);
+    mem_fill(ctx + 72, 40, 0);
+    mem_copy(ctx + 112, key32 + 16, 16);
+    mem_fill(ctx + 128, 16, 0);
+    store64(ctx + 144, 0);
+    mem_zero_secure(rp, 16);
+}
+
+fn poly1305_update(ctx: int, data: int, len: int) {
+    if len <= 0 || data == 0 { return; }
+    let off: int = 0;
+    let blen: int = load64(ctx + 144);
+    if blen > 0 {
+        let need: int = 16 - blen;
+        if len < need {
+            mem_copy(ctx + 128 + blen, data, len);
+            store64(ctx + 144, blen + len);
+            return;
+        }
+        mem_copy(ctx + 128 + blen, data, need);
+        _poly_block(ctx, ctx + 128, 0);
+        off = need;
+        blen = 0;
+    }
+    while off + 16 <= len {
+        _poly_block(ctx, data + off, 0);
+        off += 16;
+    }
+    let rem: int = len - off;
+    if rem > 0 {
+        mem_copy(ctx + 128, data + off, rem);
+    }
+    store64(ctx + 144, rem);
+}
+
+fn poly1305_pad16(ctx: int, len_mod_chk: int) {
+    let rem: int = len_mod_chk & 15;
+    if rem == 0 { return; }
+    let z: u8[16];
+    let zp: int = z;
+    mem_fill(zp, 16, 0);
+    poly1305_update(ctx, zp, 16 - rem);
+}
+
+fn poly1305_final(ctx: int, out_tag16: int) {
+    let blen: int = load64(ctx + 144);
+    if blen > 0 {
+        store8(ctx + 128 + blen, 1);
+        if blen + 1 < 16 {
+            mem_fill(ctx + 128 + blen + 1, 16 - (blen + 1), 0);
+        }
+        _poly_block(ctx, ctx + 128, 1);
+    }
+    let h0: int = load64(ctx + 72);
+    let h1: int = load64(ctx + 80);
+    let h2: int = load64(ctx + 88);
+    let h3: int = load64(ctx + 96);
+    let h4: int = load64(ctx + 104);
+
+    let c: int = h1 >>> 26; h1 &= 0x3FFFFFF; h2 += c;
+    c = h2 >>> 26; h2 &= 0x3FFFFFF; h3 += c;
+    c = h3 >>> 26; h3 &= 0x3FFFFFF; h4 += c;
+    c = h4 >>> 26; h4 &= 0x3FFFFFF; h0 += c * 5;
+    c = h0 >>> 26; h0 &= 0x3FFFFFF; h1 += c;
+
+    // Compute h + 5 - 2^130
+    let g0: int = h0 + 5; c = g0 >>> 26; g0 &= 0x3FFFFFF;
+    let g1: int = h1 + c; c = g1 >>> 26; g1 &= 0x3FFFFFF;
+    let g2: int = h2 + c; c = g2 >>> 26; g2 &= 0x3FFFFFF;
+    let g3: int = h3 + c; c = g3 >>> 26; g3 &= 0x3FFFFFF;
+    let g4: int = h4 + c - (1 << 26);
+
+    // Select g if g4 >= 0 else h (mask = 0xFFFFFFFF if g4 < 0? use sign-safe arithmetic)
+    let use_g: int = (g4 >= 0) ? 1 : 0;
+    if use_g != 0 {
+        h0 = g0; h1 = g1; h2 = g2; h3 = g3; h4 = g4;
+    }
+
+    // Reassemble h[0..4] (26-bit limbs) -> 4 x 32-bit words
+    let f0: int = zext32(h0 | (h1 << 26));
+    let f1: int = zext32((h1 >>> 6) | (h2 << 20));
+    let f2: int = zext32((h2 >>> 12) | (h3 << 14));
+    let f3: int = zext32((h3 >>> 18) | (h4 << 8));
+
+    // Add 16-byte pad word by word with carry
+    let a0: int = f0 + load32(ctx + 112);
+    let a1: int = f1 + load32(ctx + 116) + (a0 >>> 32);
+    let a2: int = f2 + load32(ctx + 120) + (a1 >>> 32);
+    let a3: int = f3 + load32(ctx + 124) + (a2 >>> 32);
+
+    store32(out_tag16 + 0, zext32(a0));
+    store32(out_tag16 + 4, zext32(a1));
+    store32(out_tag16 + 8, zext32(a2));
+    store32(out_tag16 + 12, zext32(a3));
+    mem_zero_secure(ctx, POLY1305_CTX_SIZE);
+}
+
+fn poly1305_mac(key32: int, msg: int, msg_len: int, out_tag16: int) -> int {
+    if key32 == 0 || out_tag16 == 0 || msg_len < 0 || (msg_len > 0 && msg == 0) { return -1; }
+    let ctx: u8[160];
+    let cp: int = ctx;
+    poly1305_init(cp, key32);
+    poly1305_update(cp, msg, msg_len);
+    poly1305_final(cp, out_tag16);
+    return 0;
+}
+
+// -------------------- RFC 8439 ChaCha20-Poly1305 AEAD ---------------------
+
+fn _aead_compute_tag(otk32: int, aad: int, aad_len: int, ct: int, ct_len: int, out_tag16: int) {
+    let ctx: u8[160];
+    let cp: int = ctx;
+    let lens: u8[16];
+    let lp: int = lens;
+    poly1305_init(cp, otk32);
+    if aad_len > 0 {
+        poly1305_update(cp, aad, aad_len);
+        poly1305_pad16(cp, aad_len);
+    }
+    if ct_len > 0 {
+        poly1305_update(cp, ct, ct_len);
+        poly1305_pad16(cp, ct_len);
+    }
+    store64(lp + 0, aad_len);
+    store64(lp + 8, ct_len);
+    poly1305_update(cp, lp, 16);
+    poly1305_final(cp, out_tag16);
+    mem_zero_secure(lp, 16);
+}
+
+// Encrypt plaintext[0..pt_len) -> ct[0..pt_len) and write 16-byte tag -> out_tag16.
+// Safe for in-place encryption (ct == pt). Returns pt_len on success, -1 on error.
+fn aead_chacha20_poly1305_seal(key32: int, nonce12: int, aad: int, aad_len: int,
+                                pt: int, pt_len: int, out_ct: int, out_tag16: int) -> int {
+    if key32 == 0 || nonce12 == 0 || out_tag16 == 0 || aad_len < 0 || pt_len < 0 { return -1; }
+    if (aad_len > 0 && aad == 0) || (pt_len > 0 && (pt == 0 || out_ct == 0)) { return -1; }
+    let blk0: u8[64];
+    let bp: int = blk0;
+    chacha20_block(key32, nonce12, 0, bp);
+    if pt_len > 0 {
+        chacha20_xor(key32, nonce12, 1, pt, out_ct, pt_len);
+    }
+    _aead_compute_tag(bp, aad, aad_len, out_ct, pt_len, out_tag16);
+    mem_zero_secure(bp, 64);
+    return pt_len;
+}
+
+// Verify tag16 in constant time and decrypt ct[0..ct_len) -> out_pt[0..ct_len).
+// On auth failure: zeros out_pt[0..ct_len) and returns -1. Safe in-place (out_pt == ct).
+fn aead_chacha20_poly1305_open(key32: int, nonce12: int, aad: int, aad_len: int,
+                                ct: int, ct_len: int, tag16: int, out_pt: int) -> int {
+    if key32 == 0 || nonce12 == 0 || tag16 == 0 || aad_len < 0 || ct_len < 0 { return -1; }
+    if (aad_len > 0 && aad == 0) || (ct_len > 0 && (ct == 0 || out_pt == 0)) { return -1; }
+    let blk0: u8[64];
+    let expect_tag: u8[16];
+    let bp: int = blk0;
+    let ep: int = expect_tag;
+    chacha20_block(key32, nonce12, 0, bp);
+    _aead_compute_tag(bp, aad, aad_len, ct, ct_len, ep);
+    let ok: int = mem_eq_ct(ep, tag16, 16);
+    mem_zero_secure(bp, 64);
+    mem_zero_secure(ep, 16);
+    if ok == 0 {
+        if ct_len > 0 { mem_zero_secure(out_pt, ct_len); }
+        return -1;
+    }
+    if ct_len > 0 {
+        chacha20_xor(key32, nonce12, 1, ct, out_pt, ct_len);
+    }
+    return ct_len;
+}
+
+// -------------------- RFC 5869 HKDF-SHA256 --------------------------------
+
+fn hkdf_extract(salt: int, salt_len: int, ikm: int, ikm_len: int, out_prk32: int) -> int {
+    if out_prk32 == 0 || salt_len < 0 || ikm_len < 0 { return -1; }
+    if ikm_len > 0 && ikm == 0 { return -1; }
+    let zsalt: u8[32];
+    let zp: int = zsalt;
+    let sk: int = salt;
+    let sl: int = salt_len;
+    if salt == 0 || salt_len == 0 {
+        mem_fill(zp, 32, 0);
+        sk = zp;
+        sl = 32;
+    }
+    hmac_sha256(sk, sl, ikm, ikm_len, out_prk32);
+    return 0;
+}
+
+fn hkdf_expand(prk32: int, info: int, info_len: int, out_okm: int, okm_len: int) -> int {
+    if prk32 == 0 || out_okm == 0 || info_len < 0 || okm_len < 0 || okm_len > 255 * 32 { return -1; }
+    if info_len > 0 && info == 0 { return -1; }
+    if okm_len == 0 { return 0; }
+    let t_prev: u8[32];
+    let t_cur: u8[32];
+    let tp: int = t_prev;
+    let cp: int = t_cur;
+    // RFC 5869: T(i) = HMAC(PRK, T(i-1) || info || i). Use streaming HMAC logic via ctx!
+    let kblk: u8[64];
+    let ipad: u8[64];
+    let opad: u8[64];
+    let sctx: u8[112];
+    let kp: int = kblk;
+    let ip: int = ipad;
+    let op: int = opad;
+    let sp: int = sctx;
+    mem_fill(kp, 64, 0);
+    mem_copy(kp, prk32, 32);
+    for (let j: int = 0; j < 64; j += 1) {
+        let kb: int = load8(kp + j);
+        store8(ip + j, kb ^ 0x36);
+        store8(op + j, kb ^ 0x5c);
+    }
+
+    let off: int = 0;
+    let ctr: int = 1;
+    let t_len: int = 0;
+    let ctr_b: u8[1];
+    let cbp: int = ctr_b;
+    while off < okm_len {
+        sha256_init(sp);
+        sha256_update(sp, ip, 64);
+        if t_len > 0 { sha256_update(sp, tp, 32); }
+        if info_len > 0 { sha256_update(sp, info, info_len); }
+        store8(cbp, ctr & 255);
+        sha256_update(sp, cbp, 1);
+        sha256_final(sp, cp);
+
+        sha256_init(sp);
+        sha256_update(sp, op, 64);
+        sha256_update(sp, cp, 32);
+        sha256_final(sp, tp);
+
+        let take: int = okm_len - off;
+        if take > 32 { take = 32; }
+        mem_copy(out_okm + off, tp, take);
+        off += take;
+        t_len = 32;
+        ctr += 1;
+    }
+    mem_zero_secure(kp, 64);
+    mem_zero_secure(ip, 64);
+    mem_zero_secure(op, 64);
+    mem_zero_secure(tp, 32);
+    mem_zero_secure(cp, 32);
+    return okm_len;
+}

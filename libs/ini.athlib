@@ -16,11 +16,21 @@ fn ini_new(h: int) -> int {
     let cap: int = 128;
     let doc: int = heap_alloc(h, 40);
     if (doc == 0) { return 0; }
+    let sa: int = heap_alloc(h, cap * 8);
+    let ka: int = heap_alloc(h, cap * 8);
+    let va: int = heap_alloc(h, cap * 8);
+    if (sa == 0 || ka == 0 || va == 0) {
+        if (sa != 0) { heap_free(h, sa); }
+        if (ka != 0) { heap_free(h, ka); }
+        if (va != 0) { heap_free(h, va); }
+        heap_free(h, doc);
+        return 0;
+    }
     store64(doc, 0);
     store64(doc + 8, cap);
-    store64(doc + 16, heap_alloc(h, cap * 8));
-    store64(doc + 24, heap_alloc(h, cap * 8));
-    store64(doc + 32, heap_alloc(h, cap * 8));
+    store64(doc + 16, sa);
+    store64(doc + 24, ka);
+    store64(doc + 32, va);
     return doc;
 }
 
@@ -76,6 +86,12 @@ fn ini_set_sb(h: int, doc: int, sec_sb: int, key: int, kl: int, val: int, vl: in
     let ssb: int = sb_new(h, sl + 8);
     let ksb: int = sb_new(h, kl + 8);
     let vsb: int = sb_new(h, vl + 8);
+    if (ssb == 0 || ksb == 0 || vsb == 0) {
+        if (ssb != 0) { sb_free(h, ssb); }
+        if (ksb != 0) { sb_free(h, ksb); }
+        if (vsb != 0) { sb_free(h, vsb); }
+        return;
+    }
     if (sl > 0) { sb_append_raw(h, ssb, sec, sl); }
     if (kl > 0) { sb_append_raw(h, ksb, key, kl); }
     if (vl > 0) { sb_append_raw(h, vsb, val, vl); }

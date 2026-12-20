@@ -54,7 +54,8 @@ fn bw_write_bits(bw: int, val: int, nbits: int) -> int {
     let buf: int = load64(bw);
     let cap: int = load64(bw + 8);
     let bpos: int = load64(bw + 16);
-    if (bpos + nbits > cap * 8) { return -1; }
+    if (cap < 0 || cap > 0x0FFFFFFFFFFFFFFF) { return -1; }
+    if (nbits > cap * 8 - bpos) { return -1; }
     let mode: int = load64(bw + 24);
     if (mode == 0) {
         // MSB-first
@@ -178,15 +179,17 @@ fn uleb128_encode(val: int, dst: int, cap: int) -> int {
 // Decode ULEB128 from src[0..slen]. Stores decoded value at *out_val.
 // Returns bytes consumed (>0) or -1 on error/truncated.
 fn uleb128_decode(src: int, slen: int, out_val: int) -> int {
+    if (src == 0 || slen <= 0) { return -1; }
     let res: int = 0;
     let shift: int = 0;
     let pos: int = 0;
     while (pos < slen && pos < 10) {
-        let b: int = load8(src + pos);
+        let b: int = load8(src + pos) & 255;
+        if (pos == 9 && (b > 1 || (b & 128) != 0)) { return -1; }
         res = res | ((b & 127) << shift);
         pos += 1;
         if ((b & 128) == 0) {
-            store64(out_val, res);
+            if (out_val != 0) { store64(out_val, res); }
             return pos;
         }
         shift += 7;

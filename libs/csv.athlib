@@ -83,7 +83,11 @@ fn csv_next_field(h: int, src: int, slen: int, delim: int, pos_ptr: int, out_sb:
 fn csv_count_rows(h: int, src: int, slen: int, delim: int) -> int {
     let pos_p: int = heap_alloc(h, 8);
     let fld: int = sb_new(h, 64);
-    if (pos_p == 0 || fld == 0) { return 0; }
+    if (pos_p == 0 || fld == 0) {
+        if (pos_p != 0) { heap_free(h, pos_p); }
+        if (fld != 0) { sb_free(h, fld); }
+        return 0;
+    }
     store64(pos_p, 0);
     let rows: int = 0;
     let in_row: int = 0;

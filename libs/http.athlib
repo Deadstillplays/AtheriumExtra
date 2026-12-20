@@ -114,8 +114,22 @@ fn http_mime_for_path(path: int) -> int {
     return str_addr("application/octet-stream");
 }
 
+fn _http_has_crlf(s: int) -> int {
+    if (s == 0) { return 1; }
+    let n: int = str_len(s);
+    for (let i: int = 0; i < n; i += 1) {
+        let c: int = load8(s + i) & 255;
+        if (c == 10 || c == 13 || c == 0) { return 1; }
+    }
+    return 0;
+}
+
 fn http_build_request(h: int, method: int, path: int, host: int, body: int) -> int {
+    if (_http_has_crlf(method) != 0 || _http_has_crlf(path) != 0 || _http_has_crlf(host) != 0) {
+        return 0;
+    }
     let blen: int = (body != 0) ? str_len(body) : 0;
+    if (blen < 0 || blen > 67108672) { return 0; }
     let sb: int = sb_new(h, 192 + blen);
     if (sb == 0) { return 0; }
     sb_append(h, sb, method);
@@ -136,6 +150,9 @@ fn http_build_request(h: int, method: int, path: int, host: int, body: int) -> i
 }
 
 fn http_build_response(h: int, status: int, content_type: int, body_ptr: int, body_len: int) -> int {
+    if (body_len < 0 || body_len > 67108672 || _http_has_crlf(content_type) != 0) {
+        return 0;
+    }
     let sb: int = sb_new(h, 192 + body_len);
     if (sb == 0) { return 0; }
     sb_append(h, sb, str_addr("HTTP/1.1 "));
@@ -148,7 +165,10 @@ fn http_build_response(h: int, status: int, content_type: int, body_ptr: int, bo
     sb_append_int(h, sb, body_len);
     sb_append(h, sb, str_addr("\r\nConnection: close\r\n\r\n"));
     if (body_len > 0 && body_ptr != 0) {
-        sb_append_raw(h, sb, body_ptr, body_len);
+        if (sb_append_raw(h, sb, body_ptr, body_len) == 0) {
+            sb_free(h, sb);
+            return 0;
+        }
     }
     return sb;
 }

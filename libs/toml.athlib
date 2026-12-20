@@ -65,17 +65,54 @@ fn _toml_unescape(h: int, src: int, a: int, b: int, out_sb: int) {
 }
 
 fn _toml_put(h: int, doc: int, full_k: int, ty: int, iv: int, sv_sb: int) {
+    if (doc == 0 || full_k == 0 || sv_sb == 0) { return; }
     let n: int = load64(doc);
     let cap: int = load64(doc + 8);
-    if (n >= cap) { return; }
     let ka: int = load64(doc + 16);
     let ta: int = load64(doc + 24);
     let ia: int = load64(doc + 32);
     let sa: int = load64(doc + 40);
-    let kcopy: int = sb_new(h, sb_len(full_k) + 8);
-    sb_append_raw(h, kcopy, sb_str(full_k), sb_len(full_k));
+    let fk_p: int = sb_str(full_k);
+    let fk_l: int = sb_len(full_k);
+    for (let i: int = 0; i < n; i += 1) {
+        if (_toml_sb_eq(load64(ka + i * 8), fk_p, fk_l) != 0) {
+            store64(ta + i * 8, ty);
+            store64(ia + i * 8, iv);
+            let vsb: int = load64(sa + i * 8);
+            sb_clear(vsb);
+            if (sb_len(sv_sb) > 0) { sb_append_raw(h, vsb, sb_str(sv_sb), sb_len(sv_sb)); }
+            return;
+        }
+    }
+    if (n >= cap) {
+        let ncap: int = cap * 2;
+        if (ncap <= cap) { return; }
+        let nka: int = heap_alloc(h, ncap * 8);
+        let nta: int = heap_alloc(h, ncap * 8);
+        let nia: int = heap_alloc(h, ncap * 8);
+        let nsa: int = heap_alloc(h, ncap * 8);
+        if (nka == 0 || nta == 0 || nia == 0 || nsa == 0) {
+            if (nka != 0) { heap_free(h, nka); }
+            if (nta != 0) { heap_free(h, nta); }
+            if (nia != 0) { heap_free(h, nia); }
+            if (nsa != 0) { heap_free(h, nsa); }
+            return;
+        }
+        mem_copy(nka, ka, n * 8); heap_free(h, ka); ka = nka; store64(doc + 16, ka);
+        mem_copy(nta, ta, n * 8); heap_free(h, ta); ta = nta; store64(doc + 24, ta);
+        mem_copy(nia, ia, n * 8); heap_free(h, ia); ia = nia; store64(doc + 32, ia);
+        mem_copy(nsa, sa, n * 8); heap_free(h, sa); sa = nsa; store64(doc + 40, sa);
+        store64(doc + 8, ncap);
+    }
+    let kcopy: int = sb_new(h, fk_l + 8);
     let scopy: int = sb_new(h, sb_len(sv_sb) + 8);
-    if (sb_len(sv_sb) > 0) { sb_append_raw(h, scopy, sb_str(sv_sb), sb_len(sv_sb)); }
+    if (kcopy == 0 || scopy == 0) {
+        if (kcopy != 0) { sb_free(h, kcopy); }
+        if (scopy != 0) { sb_free(h, scopy); }
+        return;
+    }
+    if (fk_l > 0 && sb_append_raw(h, kcopy, fk_p, fk_l) == 0) { sb_free(h, kcopy); sb_free(h, scopy); return; }
+    if (sb_len(sv_sb) > 0 && sb_append_raw(h, scopy, sb_str(sv_sb), sb_len(sv_sb)) == 0) { sb_free(h, kcopy); sb_free(h, scopy); return; }
     store64(ka + n * 8, kcopy);
     store64(ta + n * 8, ty);
     store64(ia + n * 8, iv);
@@ -87,16 +124,30 @@ fn toml_parse(h: int, src: int, slen: int) -> int {
     let cap: int = 128;
     let doc: int = heap_alloc(h, 48);
     if (doc == 0) { return 0; }
-    store64(doc, 0);
-    store64(doc + 8, cap);
-    store64(doc + 16, heap_alloc(h, cap * 8));
-    store64(doc + 24, heap_alloc(h, cap * 8));
-    store64(doc + 32, heap_alloc(h, cap * 8));
-    store64(doc + 40, heap_alloc(h, cap * 8));
-
+    let ka: int = heap_alloc(h, cap * 8);
+    let ta: int = heap_alloc(h, cap * 8);
+    let ia: int = heap_alloc(h, cap * 8);
+    let sa: int = heap_alloc(h, cap * 8);
     let cur_sec: int = sb_new(h, 32);
     let full_k: int = sb_new(h, 64);
     let val_sb: int = sb_new(h, 64);
+    if (ka == 0 || ta == 0 || ia == 0 || sa == 0 || cur_sec == 0 || full_k == 0 || val_sb == 0) {
+        if (ka != 0) { heap_free(h, ka); }
+        if (ta != 0) { heap_free(h, ta); }
+        if (ia != 0) { heap_free(h, ia); }
+        if (sa != 0) { heap_free(h, sa); }
+        if (cur_sec != 0) { sb_free(h, cur_sec); }
+        if (full_k != 0) { sb_free(h, full_k); }
+        if (val_sb != 0) { sb_free(h, val_sb); }
+        heap_free(h, doc);
+        return 0;
+    }
+    store64(doc, 0);
+    store64(doc + 8, cap);
+    store64(doc + 16, ka);
+    store64(doc + 24, ta);
+    store64(doc + 32, ia);
+    store64(doc + 40, sa);
 
     let pos: int = 0;
     while (pos < slen) {

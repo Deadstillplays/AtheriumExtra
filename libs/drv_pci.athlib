@@ -1,0 +1,231 @@
+// drv_pci.athlib — Pure-Atherium PCIe ECAM, BAR, Capability & MSI/MSI-X Driver Kit
+// Self-contained pure Atherium library (4-engine & WATH safe, zero C dependencies).
+
+const PCI_REG_VENDOR_ID      = 0x00;
+const PCI_REG_DEVICE_ID      = 0x02;
+const PCI_REG_COMMAND        = 0x04;
+const PCI_REG_STATUS         = 0x06;
+const PCI_REG_CLASS_REV      = 0x08;
+const PCI_REG_HEADER_TYPE    = 0x0E;
+const PCI_REG_BAR0           = 0x10;
+const PCI_REG_CAP_PTR        = 0x34;
+const PCI_REG_IRQ_LINE       = 0x3C;
+
+const PCI_CMD_IO_SPACE       = 1;
+const PCI_CMD_MEM_SPACE      = 2;
+const PCI_CMD_BUS_MASTER     = 4;
+const PCI_CMD_INTX_DISABLE   = 0x400;
+
+const PCI_CAP_ID_PM          = 0x01;
+const PCI_CAP_ID_MSI         = 0x05;
+const PCI_CAP_ID_VENDOR      = 0x09;
+const PCI_CAP_ID_PCIE        = 0x10;
+const PCI_CAP_ID_MSIX        = 0x11;
+
+const PCI_ECAM_DEV_STRIDE    = 4096;
+
+fn pci_ecam_addr(ecam_base: int, bus: int, dev: int, func: int, reg: int) -> int {
+    return ecam_base + (((bus & 255) << 20) | ((dev & 31) << 15) | ((func & 7) << 12) | (reg & 0xFFF));
+}
+
+fn pci_cfg_read8(ecam_base: int, bus: int, dev: int, func: int, reg: int) -> int {
+    if ecam_base == 0 || reg < 0 || reg >= 4096 { return -1; }
+    return mmio_read8(pci_ecam_addr(ecam_base, bus, dev, func, reg));
+}
+
+fn pci_cfg_read16(ecam_base: int, bus: int, dev: int, func: int, reg: int) -> int {
+    if ecam_base == 0 || reg < 0 || reg > 4094 || (reg & 1) != 0 { return -1; }
+    return mmio_read16(pci_ecam_addr(ecam_base, bus, dev, func, reg));
+}
+
+fn pci_cfg_read32(ecam_base: int, bus: int, dev: int, func: int, reg: int) -> int {
+    if ecam_base == 0 || reg < 0 || reg > 4092 || (reg & 3) != 0 { return -1; }
+    return mmio_read32(pci_ecam_addr(ecam_base, bus, dev, func, reg));
+}
+
+fn pci_cfg_write8(ecam_base: int, bus: int, dev: int, func: int, reg: int, val: int) -> int {
+    if ecam_base == 0 || reg < 0 || reg >= 4096 { return -1; }
+    mmio_write8(pci_ecam_addr(ecam_base, bus, dev, func, reg), val & 255);
+    return 0;
+}
+
+fn pci_cfg_write16(ecam_base: int, bus: int, dev: int, func: int, reg: int, val: int) -> int {
+    if ecam_base == 0 || reg < 0 || reg > 4094 || (reg & 1) != 0 { return -1; }
+    mmio_write16(pci_ecam_addr(ecam_base, bus, dev, func, reg), val & 65535);
+    return 0;
+}
+
+fn pci_cfg_write32(ecam_base: int, bus: int, dev: int, func: int, reg: int, val: int) -> int {
+    if ecam_base == 0 || reg < 0 || reg > 4092 || (reg & 3) != 0 { return -1; }
+    mmio_write32(pci_ecam_addr(ecam_base, bus, dev, func, reg), val & 0xFFFFFFFF);
+    return 0;
+}
+
+fn pci_enable_device(ecam_base: int, bus: int, dev: int, func: int, cmd_bits: int) -> int {
+    let cur = pci_cfg_read16(ecam_base, bus, dev, func, PCI_REG_COMMAND);
+    if cur < 0 { return -1; }
+    return pci_cfg_write16(ecam_base, bus, dev, func, PCI_REG_COMMAND, cur | (cmd_bits & 0xFFFF));
+}
+
+// Probe a 32-bit or 64-bit BAR size in ECAM config space and restore original value.
+// Writes bar info into `out_info`: +0 base, +8 size, +16 is_64, +24 is_io, +32 is_prefetch.
+// Note: when run on live hardware, caller must temporarily quiesce BAR decoding if required.
+fn pci_probe_bar(ecam_base: int, bus: int, dev: int, func: int, bar_idx: int, out_info: int) -> int {
+    if bar_idx < 0 || bar_idx > 5 || out_info == 0 { return -1; }
+    let reg = PCI_REG_BAR0 + bar_idx * 4;
+    let orig_lo = pci_cfg_read32(ecam_base, bus, dev, func, reg);
+    if orig_lo < 0 { return -1; }
+    let is_io = orig_lo & 1;
+    let is_64 = (is_io == 0 && ((orig_lo >>> 1) & 3) == 2) ? 1 : 0;
+    let is_pref = (is_io == 0) ? ((orig_lo >>> 3) & 1) : 0;
+    if is_64 != 0 && bar_idx >= 5 { return -1; }
+
+    let orig_hi = 0;
+    if is_64 != 0 {
+        orig_hi = pci_cfg_read32(ecam_base, bus, dev, func, reg + 4);
+    }
+
+    pci_cfg_write32(ecam_base, bus, dev, func, reg, 0xFFFFFFFF);
+    let mask_lo = pci_cfg_read32(ecam_base, bus, dev, func, reg) & 0xFFFFFFFF;
+    pci_cfg_write32(ecam_base, bus, dev, func, reg, orig_lo);
+
+    let mask_hi = 0xFFFFFFFF;
+    if is_64 != 0 {
+        pci_cfg_write32(ecam_base, bus, dev, func, reg + 4, 0xFFFFFFFF);
+        mask_hi = pci_cfg_read32(ecam_base, bus, dev, func, reg + 4) & 0xFFFFFFFF;
+        pci_cfg_write32(ecam_base, bus, dev, func, reg + 4, orig_hi);
+    }
+
+    let sz = 0;
+    let base = 0;
+    if is_io != 0 {
+        let m = mask_lo & 0xFFFFFFFC;
+        if m != 0 { sz = ((~m) & 0xFFFFFFFF) + 1; }
+        base = orig_lo & 0xFFFFFFFC;
+    } else if is_64 != 0 {
+        let m64 = (mask_lo & 0xFFFFFFF0) | (mask_hi << 32);
+        if m64 != 0 { sz = (~m64) + 1; }
+        base = (orig_lo & 0xFFFFFFF0) | ((orig_hi & 0xFFFFFFFF) << 32);
+    } else {
+        let m32 = mask_lo & 0xFFFFFFF0;
+        if m32 != 0 { sz = ((~m32) & 0xFFFFFFFF) + 1; }
+        base = orig_lo & 0xFFFFFFF0;
+    }
+    store64(out_info + 0, base);
+    store64(out_info + 8, sz);
+    store64(out_info + 16, is_64);
+    store64(out_info + 24, is_io);
+    store64(out_info + 32, is_pref);
+    return 0;
+}
+
+// Find standard PCI capability in 256-byte legacy config space via ECAM MMIO.
+fn pci_ecam_find_cap(ecam_base: int, bus: int, dev: int, func: int, cap_id: int) -> int {
+    let status = pci_cfg_read16(ecam_base, bus, dev, func, PCI_REG_STATUS);
+    if status < 0 || (status & 0x10) == 0 { return -1; }
+    let ptr = pci_cfg_read8(ecam_base, bus, dev, func, PCI_REG_CAP_PTR) & 0xFC;
+    let hops = 0;
+    while ptr >= 0x40 && ptr <= 0xFC && hops < 48 {
+        let hdr = pci_cfg_read16(ecam_base, bus, dev, func, ptr);
+        if hdr < 0 { break; }
+        if (hdr & 0xFF) == cap_id { return ptr; }
+        ptr = (hdr >>> 8) & 0xFC;
+        hops += 1;
+    }
+    return -1;
+}
+
+// Find PCIe extended capability (offset 0x100..0xFFC) in 4KiB ECAM config space.
+fn pci_ext_cap_find(cfg_base: int, cfg_len: int, ext_cap_id: int) -> int {
+    if cfg_base == 0 || cfg_len < 0x104 { return -1; }
+    let off = 0x100;
+    let hops = 0;
+    while off >= 0x100 && off <= cfg_len - 4 && hops < 256 {
+        let hdr = mmio_read32(cfg_base + off);
+        if hdr == 0 || hdr == 0xFFFFFFFF { break; }
+        let id = hdr & 0xFFFF;
+        if id == ext_cap_id { return off; }
+        let nxt = (hdr >>> 20) & 0xFFC;
+        if nxt < 0x100 || nxt == off { break; }
+        off = nxt;
+        hops += 1;
+    }
+    return -1;
+}
+
+// Program MSI capability at `cap_off` in ECAM config space (32-bit or 64-bit).
+fn pci_msi_configure(ecam_base: int, bus: int, dev: int, func: int, cap_off: int,
+                     msg_addr: int, msg_data: int, enable: int) -> int {
+    if cap_off < 0x40 || cap_off > 0xEC { return -1; }
+    let ctrl = pci_cfg_read16(ecam_base, bus, dev, func, cap_off + 2);
+    if ctrl < 0 { return -1; }
+    let is_64 = (ctrl >>> 7) & 1;
+    pci_cfg_write32(ecam_base, bus, dev, func, cap_off + 4, msg_addr & 0xFFFFFFFF);
+    if is_64 != 0 {
+        pci_cfg_write32(ecam_base, bus, dev, func, cap_off + 8, (msg_addr >>> 32) & 0xFFFFFFFF);
+        pci_cfg_write16(ecam_base, bus, dev, func, cap_off + 12, msg_data & 0xFFFF);
+    } else {
+        pci_cfg_write16(ecam_base, bus, dev, func, cap_off + 8, msg_data & 0xFFFF);
+    }
+    let nxt_ctrl = enable != 0 ? (ctrl | 1) : (ctrl & (~1));
+    return pci_cfg_write16(ecam_base, bus, dev, func, cap_off + 2, nxt_ctrl);
+}
+
+// Parse MSI-X capability at `cap_off`. Writes to `out_info`:
+//   +0 table_bir, +8 table_off, +16 pba_bir, +24 pba_off, +32 n_vectors
+fn pci_msix_parse(cfg_base: int, cfg_len: int, cap_off: int, out_info: int) -> int {
+    if cfg_base == 0 || out_info == 0 || cap_off < 0x40 || cap_off > cfg_len - 12 { return -1; }
+    let ctrl = mmio_read16(cfg_base + cap_off + 2);
+    let tbl = mmio_read32(cfg_base + cap_off + 4);
+    let pba = mmio_read32(cfg_base + cap_off + 8);
+    store64(out_info + 0, tbl & 7);
+    store64(out_info + 8, tbl & 0xFFFFFFF8);
+    store64(out_info + 16, pba & 7);
+    store64(out_info + 24, pba & 0xFFFFFFF8);
+    store64(out_info + 32, (ctrl & 0x7FF) + 1);
+    return 0;
+}
+
+// Program entry `vec_idx` in MMIO MSI-X table (each entry is 16 bytes).
+fn pci_msix_set_entry(table_base: int, vec_idx: int, n_vectors: int,
+                      msg_addr: int, msg_data: int, masked: int) -> int {
+    if table_base == 0 || vec_idx < 0 || vec_idx >= n_vectors { return -1; }
+    let ep = table_base + vec_idx * 16;
+    mmio_write32(ep + 0, msg_addr & 0xFFFFFFFF);
+    mmio_write32(ep + 4, (msg_addr >>> 32) & 0xFFFFFFFF);
+    mmio_write32(ep + 8, msg_data & 0xFFFFFFFF);
+    mmio_write32(ep + 12, masked != 0 ? 1 : 0);
+    mem_fence();
+    return 0;
+}
+
+// Scan PCI bus (0..31 devices, single or multi-function).
+// Writes discovered devices into `out_recs` (32 bytes/record: +0 bus/dev/func packed, +8 vendor_id, +16 device_id, +24 class_rev).
+// Returns count of found functions (<= max_recs).
+fn pci_scan_bus(ecam_base: int, bus: int, out_recs: int, max_recs: int) -> int {
+    if ecam_base == 0 || out_recs == 0 || max_recs <= 0 || bus < 0 || bus > 255 { return 0; }
+    let found = 0;
+    for (let dev: int = 0; dev < 32; dev += 1) {
+        if found >= max_recs { break; }
+        let id0 = pci_cfg_read32(ecam_base, bus, dev, 0, PCI_REG_VENDOR_ID);
+        let ven0 = id0 & 0xFFFF;
+        if ven0 == 0xFFFF || ven0 == 0 { continue; }
+        let hdr0 = pci_cfg_read8(ecam_base, bus, dev, 0, PCI_REG_HEADER_TYPE);
+        let n_funcs = ((hdr0 & 0x80) != 0) ? 8 : 1;
+        for (let fn_i: int = 0; fn_i < n_funcs; fn_i += 1) {
+            if found >= max_recs { break; }
+            let id = (fn_i == 0) ? id0 : pci_cfg_read32(ecam_base, bus, dev, fn_i, PCI_REG_VENDOR_ID);
+            let ven = id & 0xFFFF;
+            if ven == 0xFFFF || ven == 0 { continue; }
+            let did = (id >>> 16) & 0xFFFF;
+            let cls = pci_cfg_read32(ecam_base, bus, dev, fn_i, PCI_REG_CLASS_REV) & 0xFFFFFFFF;
+            let rp = out_recs + found * 32;
+            store64(rp + 0, ((bus & 255) << 8) | ((dev & 31) << 3) | (fn_i & 7));
+            store64(rp + 8, ven);
+            store64(rp + 16, did);
+            store64(rp + 24, cls);
+            found += 1;
+        }
+    }
+    return found;
+}

@@ -1,0 +1,283 @@
+// drv_storage.athlib — Pure-Atherium Storage Driver Kit (BlkDev, RamDisk, NVMe, GPT, FAT32)
+// Self-contained pure Atherium library (4-engine & WATH safe, zero C dependencies).
+
+const NVME_OPC_FLUSH     = 0x00;
+const NVME_OPC_WRITE     = 0x01;
+const NVME_OPC_READ      = 0x02;
+const NVME_OPC_IDENTIFY  = 0x06;
+
+const BLK_ERR_ARGS       = -1;
+const BLK_ERR_IO         = -2;
+const BLK_ERR_RANGE      = -3;
+const BLK_ERR_CRC        = -4;
+
+struct BlkDev {
+    sector_size: int,
+    sector_count: int,
+    read_fn: int,
+    write_fn: int,
+    flush_fn: int,
+    ctx: int
+}
+
+struct RamDisk {
+    base: int,
+    sector_size: int,
+    sector_count: int
+}
+
+fn _ramdisk_read_cb(ctx: int, lba: int, n_sec: int, buf: int) -> int {
+    if ctx == 0 || buf == 0 || lba < 0 || n_sec < 0 { return BLK_ERR_ARGS; }
+    let base = load64(ctx + 0);
+    let ss = load64(ctx + 8);
+    let sc = load64(ctx + 16);
+    if lba > sc || n_sec > sc - lba { return BLK_ERR_RANGE; }
+    let bytes = n_sec * ss;
+    if bytes > 0 { mem_copy(buf, base + lba * ss, bytes); }
+    return 0;
+}
+
+fn _ramdisk_write_cb(ctx: int, lba: int, n_sec: int, buf: int) -> int {
+    if ctx == 0 || buf == 0 || lba < 0 || n_sec < 0 { return BLK_ERR_ARGS; }
+    let base = load64(ctx + 0);
+    let ss = load64(ctx + 8);
+    let sc = load64(ctx + 16);
+    if lba > sc || n_sec > sc - lba { return BLK_ERR_RANGE; }
+    let bytes = n_sec * ss;
+    if bytes > 0 { mem_copy(base + lba * ss, buf, bytes); }
+    return 0;
+}
+
+fn _ramdisk_flush_cb(ctx: int) -> int {
+    if ctx == 0 { return BLK_ERR_ARGS; }
+    mem_fence();
+    return 0;
+}
+
+fn ramdisk_init(rd: *RamDisk, base: int, sector_size: int, sector_count: int, bd: *BlkDev) -> int {
+    if rd == 0 || bd == 0 || base == 0 || sector_size <= 0 || sector_count <= 0 { return BLK_ERR_ARGS; }
+    rd.base = base;
+    rd.sector_size = sector_size;
+    rd.sector_count = sector_count;
+    bd.sector_size = sector_size;
+    bd.sector_count = sector_count;
+    bd.read_fn = fn_addr(_ramdisk_read_cb);
+    bd.write_fn = fn_addr(_ramdisk_write_cb);
+    bd.flush_fn = fn_addr(_ramdisk_flush_cb);
+    bd.ctx = rd;
+    return 0;
+}
+
+fn blk_read(bd: *BlkDev, lba: int, n_sec: int, buf: int) -> int {
+    if bd == 0 || bd.read_fn == 0 || buf == 0 || lba < 0 || n_sec < 0 { return BLK_ERR_ARGS; }
+    if lba > bd.sector_count || n_sec > bd.sector_count - lba { return BLK_ERR_RANGE; }
+    return call_fn(bd.read_fn, bd.ctx, lba, n_sec, buf);
+}
+
+fn blk_write(bd: *BlkDev, lba: int, n_sec: int, buf: int) -> int {
+    if bd == 0 || bd.write_fn == 0 || buf == 0 || lba < 0 || n_sec < 0 { return BLK_ERR_ARGS; }
+    if lba > bd.sector_count || n_sec > bd.sector_count - lba { return BLK_ERR_RANGE; }
+    return call_fn(bd.write_fn, bd.ctx, lba, n_sec, buf);
+}
+
+fn blk_flush(bd: *BlkDev) -> int {
+    if bd == 0 || bd.flush_fn == 0 { return BLK_ERR_ARGS; }
+    return call_fn(bd.flush_fn, bd.ctx);
+}
+
+// -------------------- NVMe 64-byte SQE & 16-byte CQE Helpers ------------
+
+fn nvme_build_identify(sqe: int, cid: int, nsid: int, prp1: int, cns: int) -> int {
+    if sqe == 0 { return BLK_ERR_ARGS; }
+    mem_fill(sqe, 64, 0);
+    let cdw0 = NVME_OPC_IDENTIFY | ((cid & 0xFFFF) << 16);
+    store32(sqe + 0, cdw0);
+    store32(sqe + 4, nsid & 0xFFFFFFFF);
+    store64(sqe + 24, prp1);
+    store32(sqe + 40, cns & 0xFF);
+    return 0;
+}
+
+fn nvme_build_rw(sqe: int, opcode: int, cid: int, nsid: int,
+                 prp1: int, prp2: int, slba: int, nlb_1based: int) -> int {
+    if sqe == 0 || nlb_1based <= 0 || nlb_1based > 65536 { return BLK_ERR_ARGS; }
+    mem_fill(sqe, 64, 0);
+    let cdw0 = (opcode & 0xFF) | ((cid & 0xFFFF) << 16);
+    store32(sqe + 0, cdw0);
+    store32(sqe + 4, nsid & 0xFFFFFFFF);
+    store64(sqe + 24, prp1);
+    store64(sqe + 32, prp2);
+    store32(sqe + 40, slba & 0xFFFFFFFF);
+    store32(sqe + 44, (slba >>> 32) & 0xFFFFFFFF);
+    store32(sqe + 48, (nlb_1based - 1) & 0xFFFF);
+    return 0;
+}
+
+fn nvme_cqe_cid(cqe: int) -> int {
+    return load16(cqe + 12) & 0xFFFF;
+}
+
+fn nvme_cqe_phase(cqe: int) -> int {
+    return (load16(cqe + 14) >>> 0) & 1;
+}
+
+fn nvme_cqe_status_code(cqe: int) -> int {
+    return (load16(cqe + 14) >>> 1) & 0xFF;
+}
+
+// -------------------- IEEE 802.3 CRC32 (GPT Verification) ---------------
+
+fn _stor_crc32(ptr: int, len: int) -> int {
+    let crc = 0xFFFFFFFF;
+    for (let i: int = 0; i < len; i += 1) {
+        crc = crc ^ (load8(ptr + i) & 255);
+        for (let b: int = 0; b < 8; b += 1) {
+            if (crc & 1) != 0 {
+                crc = (crc >>> 1) ^ 0xEDB88320;
+            } else {
+                crc = crc >>> 1;
+            }
+        }
+    }
+    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+}
+
+// -------------------- GPT Header & Entry Parser -------------------------
+
+struct GptHeader {
+    my_lba: int,
+    alt_lba: int,
+    first_usable_lba: int,
+    last_usable_lba: int,
+    part_entry_lba: int,
+    num_part_entries: int,
+    part_entry_size: int,
+    part_array_crc32: int
+}
+
+// Parse & verify GPT header (at least 92 bytes in `hdr_buf`, typically 512 bytes).
+fn gpt_parse_header(hdr_buf: int, buf_len: int, out_hdr: *GptHeader) -> int {
+    if hdr_buf == 0 || out_hdr == 0 || buf_len < 92 { return BLK_ERR_ARGS; }
+    // Signature "EFI PART" = 0x5452415020494645 LE
+    let sig_lo = load32(hdr_buf + 0) & 0xFFFFFFFF;
+    let sig_hi = load32(hdr_buf + 4) & 0xFFFFFFFF;
+    if sig_lo != 0x20494645 || sig_hi != 0x54524150 { return BLK_ERR_IO; }
+    let hdr_sz = load32(hdr_buf + 12) & 0xFFFFFFFF;
+    if hdr_sz < 92 || hdr_sz > buf_len { return BLK_ERR_RANGE; }
+    let expect_crc = load32(hdr_buf + 16) & 0xFFFFFFFF;
+    // Compute CRC32 with header CRC32 field zeroed (non-destructive)
+    store32(hdr_buf + 16, 0);
+    let calc_crc = _stor_crc32(hdr_buf, hdr_sz);
+    store32(hdr_buf + 16, expect_crc);
+    if calc_crc != expect_crc { return BLK_ERR_CRC; }
+
+    out_hdr.my_lba = load64(hdr_buf + 24);
+    out_hdr.alt_lba = load64(hdr_buf + 32);
+    out_hdr.first_usable_lba = load64(hdr_buf + 40);
+    out_hdr.last_usable_lba = load64(hdr_buf + 48);
+    out_hdr.part_entry_lba = load64(hdr_buf + 72);
+    out_hdr.num_part_entries = load32(hdr_buf + 80) & 0xFFFFFFFF;
+    out_hdr.part_entry_size = load32(hdr_buf + 84) & 0xFFFFFFFF;
+    out_hdr.part_array_crc32 = load32(hdr_buf + 88) & 0xFFFFFFFF;
+    return 0;
+}
+
+fn gpt_verify_entries_crc(hdr: *GptHeader, entries_buf: int, entries_buf_len: int) -> int {
+    if hdr == 0 || entries_buf == 0 { return BLK_ERR_ARGS; }
+    let need = hdr.num_part_entries * hdr.part_entry_size;
+    if need < 0 || need > entries_buf_len { return BLK_ERR_RANGE; }
+    let crc = _stor_crc32(entries_buf, need);
+    return (crc == hdr.part_array_crc32) ? 0 : BLK_ERR_CRC;
+}
+
+// Read GPT partition entry `idx`. Writes +0 first_lba, +8 last_lba, +16 attrs, +24 empty_flag (1 if type_guid==0).
+fn gpt_read_entry(hdr: *GptHeader, entries_buf: int, entries_buf_len: int, idx: int, out_info: int) -> int {
+    if hdr == 0 || entries_buf == 0 || out_info == 0 { return BLK_ERR_ARGS; }
+    if idx < 0 || idx >= hdr.num_part_entries || hdr.part_entry_size < 56 { return BLK_ERR_RANGE; }
+    let off = idx * hdr.part_entry_size;
+    if off > entries_buf_len - 56 { return BLK_ERR_RANGE; }
+    let ep = entries_buf + off;
+    let empty = (load64(ep + 0) == 0 && load64(ep + 8) == 0) ? 1 : 0;
+    store64(out_info + 0, load64(ep + 32));
+    store64(out_info + 8, load64(ep + 40));
+    store64(out_info + 16, load64(ep + 48));
+    store64(out_info + 24, empty);
+    return 0;
+}
+
+// -------------------- FAT32 BPB & Directory Reader ----------------------
+
+struct Fat32Vol {
+    bytes_per_sec: int,
+    sec_per_clus: int,
+    rsvd_sec_cnt: int,
+    num_fats: int,
+    fat_sz32: int,
+    root_clus: int,
+    fat_start_lba: int,
+    data_start_lba: int
+}
+
+fn fat32_parse_bpb(sec0: int, len: int, vol: *Fat32Vol) -> int {
+    if sec0 == 0 || vol == 0 || len < 512 { return BLK_ERR_ARGS; }
+    if (load16(sec0 + 510) & 0xFFFF) != 0xAA55 { return BLK_ERR_IO; }
+    let bps = load16(sec0 + 11) & 0xFFFF;
+    let spc = load8(sec0 + 13) & 0xFF;
+    let rsvd = load16(sec0 + 14) & 0xFFFF;
+    let nfats = load8(sec0 + 16) & 0xFF;
+    let fatsz = load32(sec0 + 36) & 0xFFFFFFFF;
+    let rclus = load32(sec0 + 44) & 0xFFFFFFFF;
+    if bps < 512 || (bps & (bps - 1)) != 0 || spc <= 0 || nfats <= 0 || fatsz <= 0 { return BLK_ERR_IO; }
+    vol.bytes_per_sec = bps;
+    vol.sec_per_clus = spc;
+    vol.rsvd_sec_cnt = rsvd;
+    vol.num_fats = nfats;
+    vol.fat_sz32 = fatsz;
+    vol.root_clus = rclus;
+    vol.fat_start_lba = rsvd;
+    vol.data_start_lba = rsvd + nfats * fatsz;
+    return 0;
+}
+
+fn fat32_cluster_to_lba(vol: *Fat32Vol, clus: int) -> int {
+    if vol == 0 || clus < 2 { return -1; }
+    return vol.data_start_lba + (clus - 2) * vol.sec_per_clus;
+}
+
+// Read next FAT32 cluster from loaded FAT table buffer (`fat_buf` covering byte offset `clus*4`).
+// Returns next cluster (2..0x0FFFFFEF), 0x0FFFFFFF for EOC, or <0 on error.
+fn fat32_next_cluster(fat_buf: int, fat_buf_len: int, clus: int) -> int {
+    if fat_buf == 0 || clus < 2 { return -1; }
+    let off = clus * 4;
+    if off < 0 || fat_buf_len < 4 || off > fat_buf_len - 4 { return -1; }
+    let val = load32(fat_buf + off) & 0x0FFFFFFF;
+    if val >= 0x0FFFFFF8 { return 0x0FFFFFFF; }
+    return val;
+}
+
+// Parse a 32-byte FAT32 directory entry.
+// Returns 1 if valid entry (0 if end-of-dir, 2 if deleted/LFN skip).
+// Writes +0 first_clus, +8 file_size, +16 attr; copies up to 11 SFN bytes + NUL to `out_name12`.
+fn fat32_read_dirent(ent32: int, out_name12: int, out_info: int) -> int {
+    if ent32 == 0 { return -1; }
+    let b0 = load8(ent32 + 0) & 0xFF;
+    if b0 == 0x00 { return 0; }
+    if b0 == 0xE5 { return 2; }
+    let attr = load8(ent32 + 11) & 0xFF;
+    if attr == 0x0F { return 2; } // VFAT LFN skip
+    if out_name12 != 0 {
+        for (let i: int = 0; i < 11; i += 1) {
+            store8(out_name12 + i, load8(ent32 + i) & 0xFF);
+        }
+        store8(out_name12 + 11, 0);
+    }
+    if out_info != 0 {
+        let hi = load16(ent32 + 20) & 0xFFFF;
+        let lo = load16(ent32 + 26) & 0xFFFF;
+        let fsz = load32(ent32 + 28) & 0xFFFFFFFF;
+        store64(out_info + 0, (hi << 16) | lo);
+        store64(out_info + 8, fsz);
+        store64(out_info + 16, attr);
+    }
+    return 1;
+}

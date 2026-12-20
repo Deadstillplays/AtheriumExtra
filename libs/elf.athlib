@@ -1,0 +1,168 @@
+// elf.athlib — Pure-Atherium ELF64 parser, validator, RVA mapper & executable builder.
+
+const ELF_MAGIC       = 0x464C457F; // "\x7FELF" LE
+const ELF_CLASS64     = 2;
+const ELF_DATA_LSB    = 1;
+const ELF_ET_EXEC     = 2;
+const ELF_ET_DYN      = 3;
+const ELF_EM_X86_64   = 62;
+const ELF_EM_AARCH64  = 183;
+const ELF_PT_LOAD     = 1;
+const ELF_PF_X        = 1;
+const ELF_PF_W        = 2;
+const ELF_PF_R        = 4;
+
+fn _elf_u16(p: int) -> int {
+    return load8(p) | (load8(p + 1) << 8);
+}
+
+fn _elf_u32(p: int) -> int {
+    return load8(p) | (load8(p + 1) << 8) | (load8(p + 2) << 16) | (load8(p + 3) << 24);
+}
+
+fn _elf_u64(p: int) -> int {
+    let lo: int = _elf_u32(p);
+    let hi: int = _elf_u32(p + 4);
+    return lo | (hi << 32);
+}
+
+fn _elf_w16(p: int, v: int) {
+    store8(p + 0, v & 255);
+    store8(p + 1, (v >>> 8) & 255);
+}
+
+fn _elf_w32(p: int, v: int) {
+    store8(p + 0, v & 255);
+    store8(p + 1, (v >>> 8) & 255);
+    store8(p + 2, (v >>> 16) & 255);
+    store8(p + 3, (v >>> 24) & 255);
+}
+
+fn _elf_w64(p: int, v: int) {
+    _elf_w32(p, v);
+    _elf_w32(p + 4, v >>> 32);
+}
+
+fn elf64_valid(buf: int, len: int) -> int {
+    if (buf <= 0 || len < 64) { return 0; }
+    if (_elf_u32(buf) != ELF_MAGIC) { return 0; }
+    if (load8(buf + 4) != ELF_CLASS64 || load8(buf + 5) != ELF_DATA_LSB) { return 0; }
+    if (_elf_u16(buf + 52) < 64) { return 0; }
+    return 1;
+}
+
+fn elf64_type(buf: int, len: int) -> int {
+    if (elf64_valid(buf, len) == 0) { return -1; }
+    return _elf_u16(buf + 16);
+}
+
+fn elf64_machine(buf: int, len: int) -> int {
+    if (elf64_valid(buf, len) == 0) { return -1; }
+    return _elf_u16(buf + 18);
+}
+
+fn elf64_entry(buf: int, len: int) -> int {
+    if (elf64_valid(buf, len) == 0) { return -1; }
+    return _elf_u64(buf + 24);
+}
+
+fn elf64_phoff(buf: int, len: int) -> int {
+    if (elf64_valid(buf, len) == 0) { return -1; }
+    return _elf_u64(buf + 32);
+}
+
+fn elf64_shoff(buf: int, len: int) -> int {
+    if (elf64_valid(buf, len) == 0) { return -1; }
+    return _elf_u64(buf + 40);
+}
+
+fn elf64_phnum(buf: int, len: int) -> int {
+    if (elf64_valid(buf, len) == 0) { return -1; }
+    return _elf_u16(buf + 56);
+}
+
+fn elf64_shnum(buf: int, len: int) -> int {
+    if (elf64_valid(buf, len) == 0) { return -1; }
+    return _elf_u16(buf + 60);
+}
+
+// Read Phdr `idx` into 64-byte `out_info`:
+//   [+0] type, [+8] flags, [+16] offset, [+24] vaddr,
+//   [+32] paddr, [+40] filesz, [+48] memsz, [+56] align
+fn elf64_phdr_info(buf: int, len: int, idx: int, out_info: int) -> int {
+    if (elf64_valid(buf, len) == 0 || out_info <= 0 || idx < 0) { return -1; }
+    let phentsz: int = _elf_u16(buf + 54);
+    let phnum: int   = _elf_u16(buf + 56);
+    let phoff: int   = _elf_u64(buf + 32);
+    if (idx >= phnum || phentsz < 56 || phoff < 64) { return -1; }
+    if (idx > (len - phoff) / phentsz) { return -1; }
+    let off: int = phoff + idx * phentsz;
+    if (off + 56 > len) { return -1; }
+    let p: int = buf + off;
+    store64(out_info + 0,  _elf_u32(p + 0));
+    store64(out_info + 8,  _elf_u32(p + 4));
+    store64(out_info + 16, _elf_u64(p + 8));
+    store64(out_info + 24, _elf_u64(p + 16));
+    store64(out_info + 32, _elf_u64(p + 24));
+    store64(out_info + 40, _elf_u64(p + 32));
+    store64(out_info + 48, _elf_u64(p + 40));
+    store64(out_info + 56, _elf_u64(p + 48));
+    return 0;
+}
+
+// Translate a virtual address to file offset using PT_LOAD segments (-1 if unmapped)
+fn elf64_vaddr_to_off(buf: int, len: int, va: int) -> int {
+    if (elf64_valid(buf, len) == 0) { return -1; }
+    let info: int[8];
+    let n: int = elf64_phnum(buf, len);
+    for (let i: int = 0; i < n; i += 1) {
+        if (elf64_phdr_info(buf, len, i, info) != 0) { break; }
+        if (info[0] == ELF_PT_LOAD) {
+            let v0: int = info[3];
+            let fsz: int = info[5];
+            if (va >= v0 && fsz > 0 && (va - v0) < fsz) {
+                return info[2] + (va - v0);
+            }
+        }
+    }
+    return -1;
+}
+
+// Build a standalone static ELF64 executable from raw machine code (`code_len` bytes).
+// Places ELF header (64B) + Phdr (56B), pads to offset 0x100, copies `code` there,
+// and sets e_entry = base_vaddr + 0x100. Returns total byte size or -1 on error.
+fn elf64_build_exec(out: int, out_cap: int, base_vaddr: int, code: int, code_len: int, machine: int) -> int {
+    if (out <= 0 || code <= 0 || code_len <= 0 || out_cap < 256) { return -1; }
+    if (code_len > out_cap - 256) { return -1; }
+    if ((base_vaddr & 4095) != 0) { return -1; }
+    let total: int = 256 + code_len;
+    mem_fill(out, total, 0);
+
+    // Ehdr (64 bytes)
+    _elf_w32(out + 0, ELF_MAGIC);
+    store8(out + 4, ELF_CLASS64);
+    store8(out + 5, ELF_DATA_LSB);
+    store8(out + 6, 1); // EV_CURRENT
+    _elf_w16(out + 16, ELF_ET_EXEC);
+    _elf_w16(out + 18, machine);
+    _elf_w32(out + 20, 1);
+    _elf_w64(out + 24, base_vaddr + 256); // e_entry
+    _elf_w64(out + 32, 64);               // e_phoff
+    _elf_w16(out + 52, 64);               // e_ehsize
+    _elf_w16(out + 54, 56);               // e_phentsize
+    _elf_w16(out + 56, 1);                // e_phnum
+
+    // Phdr 0: PT_LOAD R|W|X covering [0 .. total)
+    let ph: int = out + 64;
+    _elf_w32(ph + 0,  ELF_PT_LOAD);
+    _elf_w32(ph + 4,  ELF_PF_R | ELF_PF_W | ELF_PF_X);
+    _elf_w64(ph + 8,  0);
+    _elf_w64(ph + 16, base_vaddr);
+    _elf_w64(ph + 24, base_vaddr);
+    _elf_w64(ph + 32, total);
+    _elf_w64(ph + 40, total);
+    _elf_w64(ph + 48, 0x1000);
+
+    mem_copy(out + 256, code, code_len);
+    return total;
+}

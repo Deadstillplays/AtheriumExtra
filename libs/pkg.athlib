@@ -78,6 +78,56 @@ fn pkg_sb_append_bytes(base: int, pos: int, cap: int, ptr: int, blen: int) -> in
     return npos;
 }
 
+fn pkg_sb_append_sh_sq(base: int, pos: int, cap: int, s: int) -> int {
+    if (pos < 0 || s == 0) { return -1; }
+    let slen: int = str_len(s);
+    let cur: int = pos;
+    for (let i: int = 0; i < slen; i += 1) {
+        let ch: int = load8(s + i) & 255;
+        if (ch == 39) {
+            if (cur + 4 > cap) { return -1; }
+            store8(base + 2 + cur + 0, 39);
+            store8(base + 2 + cur + 1, 92);
+            store8(base + 2 + cur + 2, 39);
+            store8(base + 2 + cur + 3, 39);
+            cur += 4;
+        } else {
+            if (cur + 1 > cap) { return -1; }
+            store8(base + 2 + cur, ch);
+            cur += 1;
+        }
+    }
+    store16(base, cur);
+    store8(base + 2 + cur, 0);
+    return cur;
+}
+
+fn pkg_is_safe_id(s: int) -> int {
+    if (s == 0) { return 0; }
+    let n: int = str_len(s);
+    if (n <= 0 || n > 128) { return 0; }
+    if (load8(s) == 46) { return 0; }
+    let prev_dot: int = 0;
+    for (let i: int = 0; i < n; i += 1) {
+        let c: int = load8(s + i) & 255;
+        let ok: int = ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+                       (c >= 48 && c <= 57) || c == 95 || c == 45 || c == 46) ? 1 : 0;
+        if (ok == 0) { return 0; }
+        if (c == 46 && prev_dot != 0) { return 0; }
+        prev_dot = (c == 46) ? 1 : 0;
+    }
+    return 1;
+}
+
+fn pkg_validate_spec(spec: *PkgSpec) -> int {
+    if (spec == 0 || spec.scratch == 0 || spec.scratch_cap < 16384) { return 0; }
+    if (spec.bin_path == 0 || spec.out_dir == 0) { return 0; }
+    if (pkg_is_safe_id(spec.name) == 0 || pkg_is_safe_id(spec.app_id) == 0 || pkg_is_safe_id(spec.version) == 0) {
+        return 0;
+    }
+    return 1;
+}
+
 fn pkg_sb_str(base: int) -> str {
     return base + 2;
 }
@@ -294,6 +344,7 @@ fn pkg_sha256_compress(ws: int, blk: int) -> int {
 }
 
 fn pkg_sha256_update(ws: int, ptr: int, len: int) -> int {
+    if (ws == 0 || len <= 0 || ptr == 0) { return 0; }
     let total: int = load64(ws + 96) + len;
     store64(ws + 96, total);
     let blen: int = load64(ws + 104);
@@ -443,7 +494,7 @@ fn pkg_write_self_appimage(out_path: str, spec: *PkgSpec, hdr_buf: int, io_buf: 
 }
 
 fn pkg_build_appimage(spec: *PkgSpec) -> int {
-    if (spec == 0 || spec.scratch == 0 || spec.scratch_cap < 16384) {
+    if (pkg_validate_spec(spec) == 0) {
         return PKG_ERR_ARGS;
     }
     let p1: int = spec.scratch;              // 2048B path 1
@@ -462,18 +513,22 @@ fn pkg_build_appimage(spec: *PkgSpec) -> int {
     n = pkg_sb_append_str(p1, n, 2048, ".AppDir");
     if (n < 0) { return PKG_ERR_ARGS; }
     let appdir: str = pkg_sb_str(p1);
-    pkg_mkdir_p(appdir);
+    if (pkg_mkdir_p(appdir) != 0) { return PKG_ERR_SANDBOX; }
 
-    pkg_mkdir_p(pkg_join2(p2, 2048, appdir, "usr"));
-    pkg_mkdir_p(pkg_join2(p2, 2048, appdir, "usr/bin"));
+    let udir: str = pkg_join2(p2, 2048, appdir, "usr");
+    if (udir == 0 || pkg_mkdir_p(udir) != 0) { return PKG_ERR_ARGS; }
+    let bdir: str = pkg_join2(p2, 2048, appdir, "usr/bin");
+    if (bdir == 0 || pkg_mkdir_p(bdir) != 0) { return PKG_ERR_ARGS; }
 
     // Copy executable -> usr/bin/<name> (0755)
     let dst_bin: str = pkg_join3(p2, 2048, appdir, "usr/bin", spec.name);
+    if (dst_bin == 0) { return PKG_ERR_ARGS; }
     let cp: int = pkg_copy_file(spec.bin_path, dst_bin, io_buf, io_cap);
     if (cp != 0) { return cp; }
 
     // Write AppRun launcher directly with 0755 permissions
     let apprun_path: str = pkg_join2(p2, 2048, appdir, "AppRun");
+    if (apprun_path == 0) { return PKG_ERR_ARGS; }
     let t: int = pkg_sb_reset(txt);
     t = pkg_sb_append_str(txt, t, 4096, "#!/bin/sh\nHERE=\"$(dirname \"$(readlink -f \"$0\")\")\"\nexec \"$HERE/usr/bin/");
     t = pkg_sb_append_str(txt, t, 4096, spec.name);
@@ -527,11 +582,13 @@ fn pkg_build_appimage(spec: *PkgSpec) -> int {
     // If --allow-exec is enabled and appimagetool is installed, upgrade to SquashFS AppImage
     let c: int = pkg_sb_reset(txt);
     c = pkg_sb_append_str(txt, c, 4096, "if command -v appimagetool >/dev/null 2>&1; then ARCH=x86_64 appimagetool '");
-    c = pkg_sb_append_str(txt, c, 4096, appdir);
+    c = pkg_sb_append_sh_sq(txt, c, 4096, appdir);
     c = pkg_sb_append_str(txt, c, 4096, "' '");
-    c = pkg_sb_append_str(txt, c, 4096, appimg_path);
+    c = pkg_sb_append_sh_sq(txt, c, 4096, appimg_path);
     c = pkg_sb_append_str(txt, c, 4096, "'; fi");
-    let _pr: int = proc_run(pkg_sb_str(txt), io_buf + 8, (io_cap > 512) ? 512 : 0, io_buf);
+    if (c >= 0) {
+        let _pr: int = proc_run(pkg_sb_str(txt), io_buf + 8, (io_cap > 512) ? 512 : 0, io_buf);
+    }
     return PKG_OK;
 }
 
@@ -539,7 +596,7 @@ fn pkg_build_appimage(spec: *PkgSpec) -> int {
 // 2. Linux Flatpak Manifest, AppStream Metadata & Build Bundle Generator
 // ---------------------------------------------------------------------------
 fn pkg_build_flatpak(spec: *PkgSpec) -> int {
-    if (spec == 0 || spec.scratch == 0 || spec.scratch_cap < 16384) {
+    if (pkg_validate_spec(spec) == 0) {
         return PKG_ERR_ARGS;
     }
     let p1: int = spec.scratch;
@@ -649,7 +706,7 @@ fn pkg_build_flatpak(spec: *PkgSpec) -> int {
 // 3. macOS .app Bundle Generator
 // ---------------------------------------------------------------------------
 fn pkg_build_macos_app(spec: *PkgSpec) -> int {
-    if (spec == 0 || spec.scratch == 0 || spec.scratch_cap < 16384) {
+    if (pkg_validate_spec(spec) == 0) {
         return PKG_ERR_ARGS;
     }
     let p1: int = spec.scratch;
@@ -719,7 +776,7 @@ fn pkg_build_macos_app(spec: *PkgSpec) -> int {
 // 4. Windows Portable / .exe Distribution Bundle Generator
 // ---------------------------------------------------------------------------
 fn pkg_build_win_bundle(spec: *PkgSpec) -> int {
-    if (spec == 0 || spec.scratch == 0 || spec.scratch_cap < 16384) {
+    if (pkg_validate_spec(spec) == 0) {
         return PKG_ERR_ARGS;
     }
     let p1: int = spec.scratch;
@@ -1018,6 +1075,7 @@ fn pkg_build_android_apk_impl(spec: *PkgSpec, arm64_bin: str, x64_bin: str, is_m
     if (spec == 0 || spec.scratch == 0 || spec.scratch_cap < 16384) {
         return PKG_ERR_ARGS;
     }
+    if (pkg_validate_spec(spec) == 0) { return PKG_ERR_ARGS; }
     let p1: int     = spec.scratch;            // 1024B path 1 (stage)
     let p2: int     = spec.scratch + 1024;     // 1024B path 2 (temp)
     let txt: int    = spec.scratch + 2048;     // 2048B XML/entry text
@@ -1086,17 +1144,18 @@ fn pkg_build_android_apk_impl(spec: *PkgSpec, arm64_bin: str, x64_bin: str, is_m
     }
     pkg_sha256_mem_b64(txt + 2, t, io_buf, b64_tmp);
     mf = pkg_mf_add_entry(mf_buf, mf, 2048, "AndroidManifest.xml", b64_tmp);
-    pkg_zip_add_mem(&z, "AndroidManifest.xml", txt + 2, t, 0, io_buf);
+    if (pkg_zip_add_mem(&z, "AndroidManifest.xml", txt + 2, t, 0, io_buf) != 0) { fd_close(z.fd); return PKG_ERR_IO; }
 
     // 2. res/values/strings.xml
     t = pkg_sb_reset(txt);
     t = pkg_sb_append_str(txt, t, 2048, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n  <string name=\"app_name\">");
     t = pkg_sb_append_str(txt, t, 2048, spec.name);
     t = pkg_sb_append_str(txt, t, 2048, "</string>\n</resources>\n");
-    pkg_write_text(pkg_join2(p2, 1024, stage, "res/values/strings.xml"), txt, t);
+    let spath_xml: str = pkg_join2(p2, 1024, stage, "res/values/strings.xml");
+    if (spath_xml == 0 || pkg_write_text(spath_xml, txt, t) != 0) { fd_close(z.fd); return PKG_ERR_IO; }
     pkg_sha256_mem_b64(txt + 2, t, io_buf, b64_tmp);
     mf = pkg_mf_add_entry(mf_buf, mf, 2048, "res/values/strings.xml", b64_tmp);
-    pkg_zip_add_mem(&z, "res/values/strings.xml", txt + 2, t, 0, io_buf);
+    if (pkg_zip_add_mem(&z, "res/values/strings.xml", txt + 2, t, 0, io_buf) != 0) { fd_close(z.fd); return PKG_ERR_IO; }
 
     // 3. assets/app.meta
     t = pkg_sb_reset(txt);
@@ -1109,10 +1168,11 @@ fn pkg_build_android_apk_impl(spec: *PkgSpec, arm64_bin: str, x64_bin: str, is_m
     t = pkg_sb_append_str(txt, t, 2048, "\nabi=");
     t = pkg_sb_append_str(txt, t, 2048, primary_abi);
     t = pkg_sb_append_str(txt, t, 2048, "\nruntime=atherium\n");
-    pkg_write_text(pkg_join2(p2, 1024, stage, "assets/app.meta"), txt, t);
+    let apath_meta: str = pkg_join2(p2, 1024, stage, "assets/app.meta");
+    if (apath_meta == 0 || pkg_write_text(apath_meta, txt, t) != 0) { fd_close(z.fd); return PKG_ERR_IO; }
     pkg_sha256_mem_b64(txt + 2, t, io_buf, b64_tmp);
     mf = pkg_mf_add_entry(mf_buf, mf, 2048, "assets/app.meta", b64_tmp);
-    pkg_zip_add_mem(&z, "assets/app.meta", txt + 2, t, 0, io_buf);
+    if (pkg_zip_add_mem(&z, "assets/app.meta", txt + 2, t, 0, io_buf) != 0) { fd_close(z.fd); return PKG_ERR_IO; }
 
     // 4. Native binary payload(s) -> lib/<abi>/lib<name>.so (4-byte aligned in APK!)
     if (is_multi != 0) {
@@ -1122,13 +1182,13 @@ fn pkg_build_android_apk_impl(spec: *PkgSpec, arm64_bin: str, x64_bin: str, is_m
             ln = pkg_sb_append_str(p2, ln, 1024, spec.name);
             ln = pkg_sb_append_str(p2, ln, 1024, ".so");
             let rel_so: str = pkg_sb_str(p2);
-            pkg_zip_add_file_sha(&z, rel_so, arm64_bin, 1, io_buf, io_cap, b64_tmp);
+            if (pkg_zip_add_file_sha(&z, rel_so, arm64_bin, 1, io_buf, io_cap, b64_tmp) != 0) { fd_close(z.fd); return PKG_ERR_IO; }
             mf = pkg_mf_add_entry(mf_buf, mf, 2048, rel_so, b64_tmp);
             let sn: int = pkg_sb_reset(txt);
             sn = pkg_sb_append_str(txt, sn, 2048, stage);
             sn = pkg_sb_append_str(txt, sn, 2048, "/");
             sn = pkg_sb_append_str(txt, sn, 2048, rel_so);
-            pkg_copy_file(arm64_bin, pkg_sb_str(txt), io_buf, io_cap);
+            if (sn < 0 || pkg_copy_file(arm64_bin, pkg_sb_str(txt), io_buf, io_cap) != 0) { fd_close(z.fd); return PKG_ERR_IO; }
         }
         if (x64_bin != 0 && str_len(x64_bin) > 0) {
             let ln: int = pkg_sb_reset(p2);
@@ -1136,13 +1196,13 @@ fn pkg_build_android_apk_impl(spec: *PkgSpec, arm64_bin: str, x64_bin: str, is_m
             ln = pkg_sb_append_str(p2, ln, 1024, spec.name);
             ln = pkg_sb_append_str(p2, ln, 1024, ".so");
             let rel_so: str = pkg_sb_str(p2);
-            pkg_zip_add_file_sha(&z, rel_so, x64_bin, 1, io_buf, io_cap, b64_tmp);
+            if (pkg_zip_add_file_sha(&z, rel_so, x64_bin, 1, io_buf, io_cap, b64_tmp) != 0) { fd_close(z.fd); return PKG_ERR_IO; }
             mf = pkg_mf_add_entry(mf_buf, mf, 2048, rel_so, b64_tmp);
             let sn: int = pkg_sb_reset(txt);
             sn = pkg_sb_append_str(txt, sn, 2048, stage);
             sn = pkg_sb_append_str(txt, sn, 2048, "/");
             sn = pkg_sb_append_str(txt, sn, 2048, rel_so);
-            pkg_copy_file(x64_bin, pkg_sb_str(txt), io_buf, io_cap);
+            if (sn < 0 || pkg_copy_file(x64_bin, pkg_sb_str(txt), io_buf, io_cap) != 0) { fd_close(z.fd); return PKG_ERR_IO; }
         }
     } else {
         let ln: int = pkg_sb_reset(p2);
@@ -1152,24 +1212,25 @@ fn pkg_build_android_apk_impl(spec: *PkgSpec, arm64_bin: str, x64_bin: str, is_m
         ln = pkg_sb_append_str(p2, ln, 1024, spec.name);
         ln = pkg_sb_append_str(p2, ln, 1024, ".so");
         let rel_so: str = pkg_sb_str(p2);
-        pkg_zip_add_file_sha(&z, rel_so, spec.bin_path, 1, io_buf, io_cap, b64_tmp);
+        if (pkg_zip_add_file_sha(&z, rel_so, spec.bin_path, 1, io_buf, io_cap, b64_tmp) != 0) { fd_close(z.fd); return PKG_ERR_IO; }
         mf = pkg_mf_add_entry(mf_buf, mf, 2048, rel_so, b64_tmp);
         let sn: int = pkg_sb_reset(txt);
         sn = pkg_sb_append_str(txt, sn, 2048, stage);
         sn = pkg_sb_append_str(txt, sn, 2048, "/");
         sn = pkg_sb_append_str(txt, sn, 2048, rel_so);
-        pkg_copy_file(spec.bin_path, pkg_sb_str(txt), io_buf, io_cap);
+        if (sn < 0 || pkg_copy_file(spec.bin_path, pkg_sb_str(txt), io_buf, io_cap) != 0) { fd_close(z.fd); return PKG_ERR_IO; }
     }
 
     // 5. Optional launcher icon
     if (spec.icon_path != 0 && str_len(spec.icon_path) > 0 && file_size(spec.icon_path) > 0) {
-        pkg_zip_add_file_sha(&z, "res/drawable/ic_launcher.png", spec.icon_path, 0, io_buf, io_cap, b64_tmp);
+        if (pkg_zip_add_file_sha(&z, "res/drawable/ic_launcher.png", spec.icon_path, 0, io_buf, io_cap, b64_tmp) != 0) { fd_close(z.fd); return PKG_ERR_IO; }
         mf = pkg_mf_add_entry(mf_buf, mf, 2048, "res/drawable/ic_launcher.png", b64_tmp);
     }
 
     // 6. META-INF/MANIFEST.MF (with SHA-256-Digest entries for every packaged file)
-    pkg_write_text(pkg_join2(p2, 1024, stage, "META-INF/MANIFEST.MF"), mf_buf, mf);
-    pkg_zip_add_mem(&z, "META-INF/MANIFEST.MF", mf_buf + 2, mf, 0, io_buf);
+    let mf_path: str = pkg_join2(p2, 1024, stage, "META-INF/MANIFEST.MF");
+    if (mf_path == 0 || pkg_write_text(mf_path, mf_buf, mf) != 0) { fd_close(z.fd); return PKG_ERR_IO; }
+    if (pkg_zip_add_mem(&z, "META-INF/MANIFEST.MF", mf_buf + 2, mf, 0, io_buf) != 0) { fd_close(z.fd); return PKG_ERR_IO; }
 
     let fin: int = pkg_zip_finish(&z, io_buf);
     if (fin != 0) { return fin; }

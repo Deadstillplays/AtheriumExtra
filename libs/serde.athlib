@@ -1,0 +1,243 @@
+// serde.athlib — Pure-Atherium Binary TLV + LEB128/ZigZag Structured Codec
+// Wire format: typed fields with explicit 1-byte tag + ULEB128/SLEB128/length-prefixed values.
+// Bounds-checked, overflow-safe, zero C deps, 4-engine & WATH bit-exact.
+
+const SRD_TAG_NULL     = 0;
+const SRD_TAG_BOOL     = 1;
+const SRD_TAG_INT      = 2;
+const SRD_TAG_UINT     = 3;
+const SRD_TAG_FLOAT    = 4;
+const SRD_TAG_BYTES    = 5;
+const SRD_TAG_ARRAY    = 6;
+const SRD_TAG_MAP      = 7;
+
+const SRD_OK           = 0;
+const SRD_ERR_EOF      = -1;
+const SRD_ERR_FULL     = -2;
+const SRD_ERR_TYPE     = -3;
+const SRD_ERR_OVERFLOW = -4;
+
+struct SerdeBuf {
+    buf: int,
+    pos: int,
+    cap: int,
+    len: int
+}
+
+fn serde_w_init(sb: *SerdeBuf, buf: int, cap: int) -> int {
+    if sb == 0 || buf == 0 || cap < 0 { return -1; }
+    sb.buf = buf;
+    sb.pos = 0;
+    sb.cap = cap;
+    sb.len = 0;
+    return 0;
+}
+
+fn serde_r_init(sb: *SerdeBuf, buf: int, len: int) -> int {
+    if sb == 0 || buf == 0 || len < 0 { return -1; }
+    sb.buf = buf;
+    sb.pos = 0;
+    sb.cap = len;
+    sb.len = len;
+    return 0;
+}
+
+fn serde_w_size(sb: *SerdeBuf) -> int { return sb != 0 ? sb.pos : 0; }
+fn serde_r_rem(sb: *SerdeBuf) -> int  { return sb != 0 ? (sb.len - sb.pos) : 0; }
+
+fn serde_zigzag_enc(v: int) -> int {
+    return (v << 1) ^ (v >> 63);
+}
+
+fn serde_zigzag_dec(u: int) -> int {
+    return (u >>> 1) ^ (-(u & 1));
+}
+
+fn serde_w_u8(sb: *SerdeBuf, v: int) -> int {
+    if sb == 0 || sb.pos < 0 || sb.cap < 1 || sb.pos > sb.cap - 1 { return SRD_ERR_FULL; }
+    store8(sb.buf + sb.pos, v & 255);
+    sb.pos += 1;
+    return SRD_OK;
+}
+
+fn serde_w_uleb(sb: *SerdeBuf, val: int) -> int {
+    if sb == 0 { return SRD_ERR_FULL; }
+    let u = val;
+    for (let i: int = 0; i < 10; i += 1) {
+        if sb.pos > sb.cap - 1 { return SRD_ERR_FULL; }
+        let b = u & 0x7F;
+        u = u >>> 7;
+        if u != 0 { b = b | 0x80; }
+        store8(sb.buf + sb.pos, b);
+        sb.pos += 1;
+        if u == 0 { return SRD_OK; }
+    }
+    return SRD_ERR_OVERFLOW;
+}
+
+fn serde_w_sleb(sb: *SerdeBuf, v: int) -> int {
+    return serde_w_uleb(sb, serde_zigzag_enc(v));
+}
+
+fn serde_w_null(sb: *SerdeBuf) -> int {
+    return serde_w_u8(sb, SRD_TAG_NULL);
+}
+
+fn serde_w_bool(sb: *SerdeBuf, v: int) -> int {
+    if serde_w_u8(sb, SRD_TAG_BOOL) != 0 { return SRD_ERR_FULL; }
+    return serde_w_u8(sb, v != 0 ? 1 : 0);
+}
+
+fn serde_w_int(sb: *SerdeBuf, v: int) -> int {
+    if serde_w_u8(sb, SRD_TAG_INT) != 0 { return SRD_ERR_FULL; }
+    return serde_w_sleb(sb, v);
+}
+
+fn serde_w_uint(sb: *SerdeBuf, v: int) -> int {
+    if serde_w_u8(sb, SRD_TAG_UINT) != 0 { return SRD_ERR_FULL; }
+    return serde_w_uleb(sb, v);
+}
+
+fn serde_w_float(sb: *SerdeBuf, f: float) -> int {
+    if serde_w_u8(sb, SRD_TAG_FLOAT) != 0 { return SRD_ERR_FULL; }
+    if sb.cap < 8 || sb.pos > sb.cap - 8 { return SRD_ERR_FULL; }
+    let bits: int = float_to_bits(f);
+    store64(sb.buf + sb.pos, bits);
+    sb.pos += 8;
+    return SRD_OK;
+}
+
+fn serde_w_bytes(sb: *SerdeBuf, ptr: int, blen: int) -> int {
+    if sb == 0 || blen < 0 || (blen > 0 && ptr == 0) { return SRD_ERR_FULL; }
+    if serde_w_u8(sb, SRD_TAG_BYTES) != 0 { return SRD_ERR_FULL; }
+    if serde_w_uleb(sb, blen) != 0 { return SRD_ERR_FULL; }
+    if blen > sb.cap - sb.pos { return SRD_ERR_FULL; }
+    if blen > 0 { mem_copy(sb.buf + sb.pos, ptr, blen); }
+    sb.pos += blen;
+    return SRD_OK;
+}
+
+fn serde_w_str(sb: *SerdeBuf, s: int) -> int {
+    if s == 0 { return serde_w_bytes(sb, 0, 0); }
+    return serde_w_bytes(sb, s, str_len(s));
+}
+
+fn serde_w_array(sb: *SerdeBuf, count: int) -> int {
+    if count < 0 { return SRD_ERR_FULL; }
+    if serde_w_u8(sb, SRD_TAG_ARRAY) != 0 { return SRD_ERR_FULL; }
+    return serde_w_uleb(sb, count);
+}
+
+fn serde_w_map(sb: *SerdeBuf, count: int) -> int {
+    if count < 0 { return SRD_ERR_FULL; }
+    if serde_w_u8(sb, SRD_TAG_MAP) != 0 { return SRD_ERR_FULL; }
+    return serde_w_uleb(sb, count);
+}
+
+// -------------------- Reader Functions ----------------------------------
+
+fn serde_r_u8(sb: *SerdeBuf, out_ptr: int) -> int {
+    if sb == 0 || sb.pos < 0 || sb.len < 1 || sb.pos > sb.len - 1 { return SRD_ERR_EOF; }
+    let v = load8(sb.buf + sb.pos) & 255;
+    sb.pos += 1;
+    if out_ptr != 0 { store64(out_ptr, v); }
+    return SRD_OK;
+}
+
+fn serde_r_peek_tag(sb: *SerdeBuf) -> int {
+    if sb == 0 || sb.pos < 0 || sb.pos >= sb.len { return SRD_ERR_EOF; }
+    return load8(sb.buf + sb.pos) & 255;
+}
+
+fn serde_r_uleb(sb: *SerdeBuf, out_ptr: int) -> int {
+    if sb == 0 || out_ptr == 0 { return SRD_ERR_EOF; }
+    let res = 0;
+    let shift = 0;
+    for (let i: int = 0; i < 10; i += 1) {
+        if sb.pos >= sb.len { return SRD_ERR_EOF; }
+        let b = load8(sb.buf + sb.pos) & 255;
+        sb.pos += 1;
+        if i == 9 && b > 1 { return SRD_ERR_OVERFLOW; }
+        res = res | ((b & 0x7F) << shift);
+        if (b & 0x80) == 0 {
+            store64(out_ptr, res);
+            return SRD_OK;
+        }
+        shift += 7;
+    }
+    return SRD_ERR_OVERFLOW;
+}
+
+fn serde_r_bool(sb: *SerdeBuf, out_ptr: int) -> int {
+    let t: u8[8];
+    let tp: int = t;
+    if serde_r_u8(sb, tp) != 0 { return SRD_ERR_EOF; }
+    if load64(tp) != SRD_TAG_BOOL { return SRD_ERR_TYPE; }
+    if serde_r_u8(sb, tp) != 0 { return SRD_ERR_EOF; }
+    if out_ptr != 0 { store64(out_ptr, load64(tp) != 0 ? 1 : 0); }
+    return SRD_OK;
+}
+
+fn serde_r_int(sb: *SerdeBuf, out_ptr: int) -> int {
+    let t: u8[8];
+    let tp: int = t;
+    if serde_r_u8(sb, tp) != 0 { return SRD_ERR_EOF; }
+    if load64(tp) != SRD_TAG_INT { return SRD_ERR_TYPE; }
+    let r = serde_r_uleb(sb, tp);
+    if r != 0 { return r; }
+    if out_ptr != 0 { store64(out_ptr, serde_zigzag_dec(load64(tp))); }
+    return SRD_OK;
+}
+
+fn serde_r_uint(sb: *SerdeBuf, out_ptr: int) -> int {
+    let t: u8[8];
+    let tp: int = t;
+    if serde_r_u8(sb, tp) != 0 { return SRD_ERR_EOF; }
+    if load64(tp) != SRD_TAG_UINT { return SRD_ERR_TYPE; }
+    return serde_r_uleb(sb, out_ptr);
+}
+
+fn serde_r_float_bits(sb: *SerdeBuf, out_bits_ptr: int) -> int {
+    let t: u8[8];
+    let tp: int = t;
+    if serde_r_u8(sb, tp) != 0 { return SRD_ERR_EOF; }
+    if load64(tp) != SRD_TAG_FLOAT { return SRD_ERR_TYPE; }
+    if sb.len < 8 || sb.pos > sb.len - 8 { return SRD_ERR_EOF; }
+    if out_bits_ptr != 0 { store64(out_bits_ptr, load64(sb.buf + sb.pos)); }
+    sb.pos += 8;
+    return SRD_OK;
+}
+
+fn serde_r_bytes(sb: *SerdeBuf, out_buf: int, out_cap: int, out_len_ptr: int) -> int {
+    let t: u8[8];
+    let tp: int = t;
+    if serde_r_u8(sb, tp) != 0 { return SRD_ERR_EOF; }
+    if load64(tp) != SRD_TAG_BYTES { return SRD_ERR_TYPE; }
+    if serde_r_uleb(sb, tp) != 0 { return SRD_ERR_OVERFLOW; }
+    let blen = load64(tp);
+    if blen < 0 || blen > sb.len - sb.pos { return SRD_ERR_EOF; }
+    if out_buf != 0 {
+        if blen > out_cap { return SRD_ERR_FULL; }
+        if blen > 0 { mem_copy(out_buf, sb.buf + sb.pos, blen); }
+        if blen < out_cap { store8(out_buf + blen, 0); }
+    }
+    sb.pos += blen;
+    if out_len_ptr != 0 { store64(out_len_ptr, blen); }
+    return SRD_OK;
+}
+
+fn serde_r_array(sb: *SerdeBuf, out_cnt_ptr: int) -> int {
+    let t: u8[8];
+    let tp: int = t;
+    if serde_r_u8(sb, tp) != 0 { return SRD_ERR_EOF; }
+    if load64(tp) != SRD_TAG_ARRAY { return SRD_ERR_TYPE; }
+    return serde_r_uleb(sb, out_cnt_ptr);
+}
+
+fn serde_r_map(sb: *SerdeBuf, out_cnt_ptr: int) -> int {
+    let t: u8[8];
+    let tp: int = t;
+    if serde_r_u8(sb, tp) != 0 { return SRD_ERR_EOF; }
+    if load64(tp) != SRD_TAG_MAP { return SRD_ERR_TYPE; }
+    return serde_r_uleb(sb, out_cnt_ptr);
+}

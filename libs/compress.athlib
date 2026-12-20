@@ -40,7 +40,8 @@ fn lz_rd_u32(p: int) -> int {
 
 // Compress src[0..slen) into dst[0..dcap). Returns compressed length, or -1 if dcap too small.
 fn lz_compress(h: int, src: int, slen: int, dst: int, dcap: int) -> int {
-    if (slen < 0 || dcap < LZAT_HDR) { return -1; }
+    if (dst == 0 || slen < 0 || slen > 0x7FFFFFFF || dcap < LZAT_HDR) { return -1; }
+    if (slen > 0 && src == 0) { return -1; }
     lz_wr_u32(dst + 0, LZAT_MAGIC);
     lz_wr_u32(dst + 4, slen);
     lz_wr_u32(dst + 8, adler32(src, slen));
@@ -62,7 +63,8 @@ fn lz_compress(h: int, src: int, slen: int, dst: int, dcap: int) -> int {
             let b0: int = load8(src + i) & 255;
             let b1: int = load8(src + i + 1) & 255;
             let b2: int = load8(src + i + 2) & 255;
-            let hidx: int = ((b0 * 2654435761 ^ (b1 << 8) ^ (b2 << 16)) >> 12) & 4095;
+            let tri: int = b0 | (b1 << 8) | (b2 << 16);
+            let hidx: int = ((tri * 2654435761) >>> 20) & 4095;
             let prev: int = (load32(htab + hidx * 4) & 0xFFFFFFFF) - 1;
             store32(htab + hidx * 4, i + 1);
             if (prev >= 0) {
@@ -126,7 +128,8 @@ fn lz_compress(h: int, src: int, slen: int, dst: int, dcap: int) -> int {
 // Verifies header magic, bounds, exact output length, and Adler32 checksum.
 // Returns decompressed byte count, or -1 on corruption / buffer too small.
 fn lz_decompress(src: int, slen: int, dst: int, dcap: int) -> int {
-    if (slen < LZAT_HDR) { return -1; }
+    if (src == 0 || slen < LZAT_HDR || dcap < 0) { return -1; }
+    if (dst == 0 && dcap > 0) { return -1; }
     if (lz_rd_u32(src + 0) != LZAT_MAGIC) { return -1; }
     let orig: int = lz_rd_u32(src + 4);
     let expect_sum: int = lz_rd_u32(src + 8);

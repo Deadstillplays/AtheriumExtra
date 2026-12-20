@@ -17,8 +17,16 @@ fn tpl_new(h: int) -> int {
     if (ctx == 0) { return 0; }
     store64(ctx, 0);
     store64(ctx + 8, cap);
-    store64(ctx + 16, heap_alloc(h, cap * 8));
-    store64(ctx + 24, heap_alloc(h, cap * 8));
+    let arr_k: int = heap_alloc(h, cap * 8);
+    let arr_v: int = heap_alloc(h, cap * 8);
+    if (arr_k == 0 || arr_v == 0) {
+        if (arr_k != 0) { heap_free(h, arr_k); }
+        if (arr_v != 0) { heap_free(h, arr_v); }
+        heap_free(h, ctx);
+        return 0;
+    }
+    store64(ctx + 16, arr_k);
+    store64(ctx + 24, arr_v);
     return ctx;
 }
 
@@ -61,8 +69,13 @@ fn tpl_set_raw(h: int, ctx: int, kp: int, kl: int, vp: int, vl: int) {
     if (n >= cap) { return; }
     let ksb: int = sb_new(h, kl + 8);
     let vsb: int = sb_new(h, vl + 8);
-    if (kl > 0) { sb_append_raw(h, ksb, kp, kl); }
-    if (vl > 0) { sb_append_raw(h, vsb, vp, vl); }
+    if (ksb == 0 || vsb == 0) {
+        if (ksb != 0) { sb_free(h, ksb); }
+        if (vsb != 0) { sb_free(h, vsb); }
+        return;
+    }
+    if (kl > 0 && sb_append_raw(h, ksb, kp, kl) == 0) { sb_free(h, ksb); sb_free(h, vsb); return; }
+    if (vl > 0 && sb_append_raw(h, vsb, vp, vl) == 0) { sb_free(h, ksb); sb_free(h, vsb); return; }
     store64(ka + n * 8, ksb);
     store64(va + n * 8, vsb);
     store64(ctx, n + 1);
@@ -73,25 +86,12 @@ fn tpl_set(h: int, ctx: int, key: str, val: str) {
 }
 
 fn tpl_set_int(h: int, ctx: int, key: str, val: int) {
-    let sb: int = sb_new(h, 24);
-    if (val == 0) {
-        sb_push_char(h, sb, 48);
-    } else {
-        let n: int = val;
-        if (n < 0) { sb_push_char(h, sb, 45); n = 0 - n; }
-        let tmp: int = heap_alloc(h, 24);
-        let len: int = 0;
-        while (n > 0 && len < 22) {
-            store8(tmp + len, 48 + (n % 10));
-            n = n / 10;
-            len += 1;
-        }
-        for (let i: int = len - 1; i >= 0; i -= 1) {
-            sb_push_char(h, sb, load8(tmp + i));
-        }
-        heap_free(h, tmp);
+    if (ctx == 0) { return; }
+    let sb: int = sb_new(h, 32);
+    if (sb == 0) { return; }
+    if (sb_append_int(h, sb, val) != 0) {
+        tpl_set_raw(h, ctx, key, str_len(key), sb_str(sb), sb_len(sb));
     }
-    tpl_set_raw(h, ctx, key, str_len(key), sb_str(sb), sb_len(sb));
     sb_free(h, sb);
 }
 

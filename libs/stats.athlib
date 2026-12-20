@@ -77,6 +77,7 @@ fn stats_percentile(h: int, xs: int, n: int, p: float) -> float {
     if (n <= 0) { return 0.0; }
     if (n == 1) { return load_f64(xs); }
     let cp: int = heap_alloc(h, n * 8);
+    if (cp == 0) { return 0.0; }
     for (let i: int = 0; i < n; i += 1) { store_f64(cp + i * 8, load_f64(xs + i * 8)); }
     _stats_sort_f64(cp, n);
     let pc: float = clampf(p, 0.0, 100.0);

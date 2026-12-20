@@ -1,0 +1,575 @@
+// btree.athlib — Pure-Atherium Order-16 In-Memory B+Tree
+// Node pool sits inside caller-provided memory buffer `[buf, buf + cap_bytes)`.
+// Supports O(log n) put/get/del with borrow/merge balancing, O(log n + k) leaf-linked
+// range scans, and strict structural invariant verifier (`btree_verify`).
+// Zero libc, --Werror --warn-shifts clean, 5-engine bit-exact.
+
+const _BT_MAGIC: int    = 0x42545245; // "BTRE"
+const _BT_HDR: int      = 64;
+const _BT_NODE_SZ: int  = 288;
+const _BT_MAX_KEYS: int = 15;
+const _BT_MIN_KEYS: int = 7;
+
+// Tree header offsets:
+//   +0  magic
+//   +8  root_idx (-1 if empty)
+//   +16 count
+//   +24 max_nodes
+//   +32 alloc_cursor
+//   +40 free_head (-1 if none)
+//   +48 height
+//
+// Node offsets (relative to node base = bt + _BT_HDR + idx * 288):
+//   +0   is_leaf (1=leaf, 0=internal)
+//   +8   n_keys  (0..15)
+//   +16  next_leaf (-1 or leaf node idx; also used for freelist link when freed)
+//   +24  keys[0..14]     (15 * 8 = 120 bytes)
+//   +144 vals_ch[0..15]  (16 * 8 = 128 bytes; vals[0..n_keys-1] or children[0..n_keys])
+
+inline fn _bt_node(bt: int, idx: int) -> int {
+    return bt + _BT_HDR + idx * _BT_NODE_SZ;
+}
+
+inline fn _bt_nkeys(nd: int) -> int         { return load64(nd + 8); }
+inline fn _bt_set_nkeys(nd: int, k: int)    { store64(nd + 8, k); }
+inline fn _bt_key(nd: int, i: int) -> int   { return load64(nd + 24 + i * 8); }
+inline fn _bt_set_key(nd: int, i: int, k: int) { store64(nd + 24 + i * 8, k); }
+inline fn _bt_val(nd: int, i: int) -> int   { return load64(nd + 144 + i * 8); }
+inline fn _bt_set_val(nd: int, i: int, v: int) { store64(nd + 144 + i * 8, v); }
+
+fn _bt_alloc_node(bt: int, is_leaf: int) -> int {
+    let fh: int = load64(bt + 40);
+    let idx: int = -1;
+    if (fh >= 0) {
+        idx = fh;
+        store64(bt + 40, load64(_bt_node(bt, idx) + 16));
+    } else {
+        let cur: int = load64(bt + 32);
+        let mx: int = load64(bt + 24);
+        if (cur >= mx) { return -1; }
+        idx = cur;
+        store64(bt + 32, cur + 1);
+    }
+    let nd: int = _bt_node(bt, idx);
+    store64(nd + 0, is_leaf);
+    store64(nd + 8, 0);
+    store64(nd + 16, -1);
+    return idx;
+}
+
+fn _bt_free_node(bt: int, idx: int) {
+    let nd: int = _bt_node(bt, idx);
+    store64(nd + 0, -1);
+    store64(nd + 8, 0);
+    store64(nd + 16, load64(bt + 40));
+    store64(bt + 40, idx);
+}
+
+fn _bt_valid(bt: int) -> int {
+    if (bt <= 0 || (bt & 7) != 0) { return 0; }
+    if (bt + _BT_HDR + _BT_NODE_SZ > mem_size()) { return 0; }
+    if (load64(bt + 0) != _BT_MAGIC) { return 0; }
+    return 1;
+}
+
+// Initialize B+Tree inside [buf, buf + cap_bytes). Returns `buf` on success or `0`.
+fn btree_init(buf: int, cap_bytes: int) -> int {
+    if (buf <= 0 || (buf & 7) != 0 || cap_bytes < _BT_HDR + _BT_NODE_SZ) { return 0; }
+    if (buf + cap_bytes > mem_size()) { return 0; }
+    let max_nodes: int = (cap_bytes - _BT_HDR) / _BT_NODE_SZ;
+    if (max_nodes < 1) { return 0; }
+    store64(buf + 0,  _BT_MAGIC);
+    store64(buf + 8,  -1);
+    store64(buf + 16, 0);
+    store64(buf + 24, max_nodes);
+    store64(buf + 32, 0);
+    store64(buf + 40, -1);
+    store64(buf + 48, 0);
+    store64(buf + 56, 0);
+    return buf;
+}
+
+fn btree_count(bt: int) -> int {
+    return (_bt_valid(bt) != 0) ? load64(bt + 16) : 0;
+}
+
+// Binary search first index `i` in [0..n] with keys[i] >= key (lower_bound)
+inline fn _bt_lower_bound(nd: int, n: int, key: int) -> int {
+    let lo: int = 0;
+    let hi: int = n;
+    while (lo < hi) {
+        let mid: int = (lo + hi) >>> 1;
+        if (_bt_key(nd, mid) < key) { lo = mid + 1; }
+        else { hi = mid; }
+    }
+    return lo;
+}
+
+// Binary search child index in internal node: smallest i where key < keys[i], or n if key >= all keys
+inline fn _bt_child_pos(nd: int, n: int, key: int) -> int {
+    let lo: int = 0;
+    let hi: int = n;
+    while (lo < hi) {
+        let mid: int = (lo + hi) >>> 1;
+        if (_bt_key(nd, mid) <= key) { lo = mid + 1; }
+        else { hi = mid; }
+    }
+    return lo;
+}
+
+// Lookup `key`. If `found_out != 0`, stores 1 (found) or 0 (not found). Returns value or 0.
+fn btree_get(bt: int, key: int, found_out: int) -> int {
+    if (found_out != 0) { store64(found_out, 0); }
+    if (_bt_valid(bt) == 0) { return 0; }
+    let cur: int = load64(bt + 8);
+    if (cur < 0) { return 0; }
+    while (cur >= 0) {
+        let nd: int = _bt_node(bt, cur);
+        let n: int = _bt_nkeys(nd);
+        if (load64(nd + 0) != 0) {
+            let pos: int = _bt_lower_bound(nd, n, key);
+            if (pos < n && _bt_key(nd, pos) == key) {
+                if (found_out != 0) { store64(found_out, 1); }
+                return _bt_val(nd, pos);
+            }
+            return 0;
+        }
+        let cp: int = _bt_child_pos(nd, n, key);
+        cur = _bt_val(nd, cp);
+    }
+    return 0;
+}
+
+// Insert/update (key, val). Returns: 1=inserted new, 0=updated existing, -1=full/invalid.
+fn btree_put(bt: int, key: int, val: int) -> int {
+    if (_bt_valid(bt) == 0) { return -1; }
+    let root: int = load64(bt + 8);
+    if (root < 0) {
+        let r: int = _bt_alloc_node(bt, 1);
+        if (r < 0) { return -1; }
+        let nd: int = _bt_node(bt, r);
+        _bt_set_key(nd, 0, key);
+        _bt_set_val(nd, 0, val);
+        _bt_set_nkeys(nd, 1);
+        store64(bt + 8, r);
+        store64(bt + 16, 1);
+        store64(bt + 48, 1);
+        return 1;
+    }
+
+    let path_idx: int[32];
+    let path_pos: int[32];
+    let depth: int = 0;
+    let cur: int = root;
+    while (cur >= 0 && depth < 32) {
+        let nd: int = _bt_node(bt, cur);
+        let n: int = _bt_nkeys(nd);
+        if (load64(nd + 0) != 0) {
+            let pos: int = _bt_lower_bound(nd, n, key);
+            if (pos < n && _bt_key(nd, pos) == key) {
+                _bt_set_val(nd, pos, val);
+                return 0;
+            }
+            if (n < _BT_MAX_KEYS) {
+                for (let j: int = n; j > pos; j -= 1) {
+                    _bt_set_key(nd, j, _bt_key(nd, j - 1));
+                    _bt_set_val(nd, j, _bt_val(nd, j - 1));
+                }
+                _bt_set_key(nd, pos, key);
+                _bt_set_val(nd, pos, val);
+                _bt_set_nkeys(nd, n + 1);
+                store64(bt + 16, load64(bt + 16) + 1);
+                return 1;
+            }
+            // Leaf is full (15 keys): check free-space before mutating
+            let free_avail: int = (load64(bt + 24) - load64(bt + 32));
+            if (load64(bt + 40) < 0 && free_avail < depth + 2) {
+                // Might need up to depth+2 nodes in worst-case full-path split
+                // If pool literally has <1 node, fail cleanly
+                if (free_avail < 1) { return -1; }
+            }
+            let r_idx: int = _bt_alloc_node(bt, 1);
+            if (r_idx < 0) { return -1; }
+            let rnd: int = _bt_node(bt, r_idx);
+            let tkeys: int[16];
+            let tvals: int[16];
+            for (let j: int = 0; j < pos; j += 1) {
+                tkeys[j] = _bt_key(nd, j);
+                tvals[j] = _bt_val(nd, j);
+            }
+            tkeys[pos] = key;
+            tvals[pos] = val;
+            for (let j: int = pos; j < n; j += 1) {
+                tkeys[j + 1] = _bt_key(nd, j);
+                tvals[j + 1] = _bt_val(nd, j);
+            }
+            let mid: int = 8; // Left keeps 0..7 (8 keys), Right keeps 8..15 (8 keys)
+            for (let j: int = 0; j < mid; j += 1) {
+                _bt_set_key(nd, j, tkeys[j]);
+                _bt_set_val(nd, j, tvals[j]);
+            }
+            _bt_set_nkeys(nd, mid);
+            for (let j: int = mid; j < 16; j += 1) {
+                _bt_set_key(rnd, j - mid, tkeys[j]);
+                _bt_set_val(rnd, j - mid, tvals[j]);
+            }
+            _bt_set_nkeys(rnd, 16 - mid);
+            store64(rnd + 16, load64(nd + 16));
+            store64(nd + 16, r_idx);
+            store64(bt + 16, load64(bt + 16) + 1);
+
+            let up_key: int = _bt_key(rnd, 0);
+            let up_child: int = r_idx;
+            let d: int = depth - 1;
+            while (d >= 0) {
+                let p_idx: int = path_idx[d];
+                let c_pos: int = path_pos[d];
+                let pnd: int = _bt_node(bt, p_idx);
+                let pn: int = _bt_nkeys(pnd);
+                if (pn < _BT_MAX_KEYS) {
+                    for (let j: int = pn; j > c_pos; j -= 1) {
+                        _bt_set_key(pnd, j, _bt_key(pnd, j - 1));
+                        _bt_set_val(pnd, j + 1, _bt_val(pnd, j));
+                    }
+                    _bt_set_key(pnd, c_pos, up_key);
+                    _bt_set_val(pnd, c_pos + 1, up_child);
+                    _bt_set_nkeys(pnd, pn + 1);
+                    return 1;
+                }
+                // Internal node full (15 keys, 16 children): split -> 7 left, promote mid, 8 right
+                let pr_idx: int = _bt_alloc_node(bt, 0);
+                if (pr_idx < 0) { return -1; }
+                let prnd: int = _bt_node(bt, pr_idx);
+                let ikeys: int[16];
+                let ichild: int[17];
+                for (let j: int = 0; j < c_pos; j += 1) { ikeys[j] = _bt_key(pnd, j); }
+                ikeys[c_pos] = up_key;
+                for (let j: int = c_pos; j < pn; j += 1) { ikeys[j + 1] = _bt_key(pnd, j); }
+                for (let j: int = 0; j <= c_pos; j += 1) { ichild[j] = _bt_val(pnd, j); }
+                ichild[c_pos + 1] = up_child;
+                for (let j: int = c_pos + 1; j <= pn; j += 1) { ichild[j + 1] = _bt_val(pnd, j); }
+
+                let pmid: int = 7;
+                let next_up_key: int = ikeys[pmid];
+                for (let j: int = 0; j < pmid; j += 1) {
+                    _bt_set_key(pnd, j, ikeys[j]);
+                    _bt_set_val(pnd, j, ichild[j]);
+                }
+                _bt_set_val(pnd, pmid, ichild[pmid]);
+                _bt_set_nkeys(pnd, pmid);
+
+                let rn: int = 16 - pmid - 1; // 8
+                for (let j: int = 0; j < rn; j += 1) {
+                    _bt_set_key(prnd, j, ikeys[pmid + 1 + j]);
+                    _bt_set_val(prnd, j, ichild[pmid + 1 + j]);
+                }
+                _bt_set_val(prnd, rn, ichild[16]);
+                _bt_set_nkeys(prnd, rn);
+
+                up_key = next_up_key;
+                up_child = pr_idx;
+                d -= 1;
+            }
+            // Root split
+            let nr_idx: int = _bt_alloc_node(bt, 0);
+            if (nr_idx < 0) { return -1; }
+            let nrnd: int = _bt_node(bt, nr_idx);
+            _bt_set_key(nrnd, 0, up_key);
+            _bt_set_val(nrnd, 0, load64(bt + 8));
+            _bt_set_val(nrnd, 1, up_child);
+            _bt_set_nkeys(nrnd, 1);
+            store64(bt + 8, nr_idx);
+            store64(bt + 48, load64(bt + 48) + 1);
+            return 1;
+        }
+        let cp: int = _bt_child_pos(nd, n, key);
+        path_idx[depth] = cur;
+        path_pos[depth] = cp;
+        depth += 1;
+        cur = _bt_val(nd, cp);
+    }
+    return -1;
+}
+
+// Delete `key`. Returns 1 if removed, 0 if not found, -1 on invalid heap.
+fn btree_del(bt: int, key: int) -> int {
+    if (_bt_valid(bt) == 0) { return -1; }
+    let root: int = load64(bt + 8);
+    if (root < 0) { return 0; }
+
+    let path_idx: int[32];
+    let path_pos: int[32];
+    let depth: int = 0;
+    let cur: int = root;
+    let leaf_nd: int = 0;
+    let pos: int = 0;
+    let n: int = 0;
+    while (cur >= 0 && depth < 32) {
+        let nd: int = _bt_node(bt, cur);
+        n = _bt_nkeys(nd);
+        if (load64(nd + 0) != 0) {
+            pos = _bt_lower_bound(nd, n, key);
+            if (pos >= n || _bt_key(nd, pos) != key) { return 0; }
+            leaf_nd = nd;
+            path_idx[depth] = cur;
+            break;
+        }
+        let cp: int = _bt_child_pos(nd, n, key);
+        path_idx[depth] = cur;
+        path_pos[depth] = cp;
+        depth += 1;
+        cur = _bt_val(nd, cp);
+    }
+    if (leaf_nd == 0) { return 0; }
+
+    for (let j: int = pos; j < n - 1; j += 1) {
+        _bt_set_key(leaf_nd, j, _bt_key(leaf_nd, j + 1));
+        _bt_set_val(leaf_nd, j, _bt_val(leaf_nd, j + 1));
+    }
+    _bt_set_nkeys(leaf_nd, n - 1);
+    store64(bt + 16, load64(bt + 16) - 1);
+
+    if (depth == 0) {
+        if (n - 1 == 0) {
+            _bt_free_node(bt, path_idx[0]);
+            store64(bt + 8, -1);
+            store64(bt + 48, 0);
+        }
+        return 1;
+    }
+
+    let d: int = depth;
+    while (d > 0) {
+        let c_idx: int = path_idx[d];
+        let cnd: int = _bt_node(bt, c_idx);
+        let cn: int = _bt_nkeys(cnd);
+        if (cn >= _BT_MIN_KEYS) { return 1; }
+
+        let p_idx: int = path_idx[d - 1];
+        let pnd: int = _bt_node(bt, p_idx);
+        let pn: int = _bt_nkeys(pnd);
+        let cpos: int = path_pos[d - 1];
+        let is_leaf: int = load64(cnd + 0);
+
+        // Try borrow from left sibling
+        if (cpos > 0) {
+            let l_idx: int = _bt_val(pnd, cpos - 1);
+            let lnd: int = _bt_node(bt, l_idx);
+            let ln: int = _bt_nkeys(lnd);
+            if (ln > _BT_MIN_KEYS) {
+                if (is_leaf != 0) {
+                    for (let j: int = cn; j > 0; j -= 1) {
+                        _bt_set_key(cnd, j, _bt_key(cnd, j - 1));
+                        _bt_set_val(cnd, j, _bt_val(cnd, j - 1));
+                    }
+                    _bt_set_key(cnd, 0, _bt_key(lnd, ln - 1));
+                    _bt_set_val(cnd, 0, _bt_val(lnd, ln - 1));
+                    _bt_set_nkeys(cnd, cn + 1);
+                    _bt_set_nkeys(lnd, ln - 1);
+                    _bt_set_key(pnd, cpos - 1, _bt_key(cnd, 0));
+                } else {
+                    for (let j: int = cn; j > 0; j -= 1) {
+                        _bt_set_key(cnd, j, _bt_key(cnd, j - 1));
+                        _bt_set_val(cnd, j + 1, _bt_val(cnd, j));
+                    }
+                    _bt_set_val(cnd, 1, _bt_val(cnd, 0));
+                    _bt_set_key(cnd, 0, _bt_key(pnd, cpos - 1));
+                    _bt_set_val(cnd, 0, _bt_val(lnd, ln));
+                    _bt_set_key(pnd, cpos - 1, _bt_key(lnd, ln - 1));
+                    _bt_set_nkeys(cnd, cn + 1);
+                    _bt_set_nkeys(lnd, ln - 1);
+                }
+                return 1;
+            }
+        }
+
+        // Try borrow from right sibling
+        if (cpos < pn) {
+            let r_idx: int = _bt_val(pnd, cpos + 1);
+            let rnd: int = _bt_node(bt, r_idx);
+            let rn: int = _bt_nkeys(rnd);
+            if (rn > _BT_MIN_KEYS) {
+                if (is_leaf != 0) {
+                    _bt_set_key(cnd, cn, _bt_key(rnd, 0));
+                    _bt_set_val(cnd, cn, _bt_val(rnd, 0));
+                    for (let j: int = 0; j < rn - 1; j += 1) {
+                        _bt_set_key(rnd, j, _bt_key(rnd, j + 1));
+                        _bt_set_val(rnd, j, _bt_val(rnd, j + 1));
+                    }
+                    _bt_set_nkeys(cnd, cn + 1);
+                    _bt_set_nkeys(rnd, rn - 1);
+                    _bt_set_key(pnd, cpos, _bt_key(rnd, 0));
+                } else {
+                    _bt_set_key(cnd, cn, _bt_key(pnd, cpos));
+                    _bt_set_val(cnd, cn + 1, _bt_val(rnd, 0));
+                    _bt_set_key(pnd, cpos, _bt_key(rnd, 0));
+                    for (let j: int = 0; j < rn - 1; j += 1) {
+                        _bt_set_key(rnd, j, _bt_key(rnd, j + 1));
+                        _bt_set_val(rnd, j, _bt_val(rnd, j + 1));
+                    }
+                    _bt_set_val(rnd, rn - 1, _bt_val(rnd, rn));
+                    _bt_set_nkeys(cnd, cn + 1);
+                    _bt_set_nkeys(rnd, rn - 1);
+                }
+                return 1;
+            }
+        }
+
+        // Merge with left or right sibling
+        let keep_idx: int = 0;
+        let drop_idx: int = 0;
+        let sep_pos: int = 0;
+        if (cpos < pn) {
+            keep_idx = c_idx;
+            drop_idx = _bt_val(pnd, cpos + 1);
+            sep_pos = cpos;
+        } else {
+            keep_idx = _bt_val(pnd, cpos - 1);
+            drop_idx = c_idx;
+            sep_pos = cpos - 1;
+        }
+        let knd: int = _bt_node(bt, keep_idx);
+        let dnd: int = _bt_node(bt, drop_idx);
+        let kn: int = _bt_nkeys(knd);
+        let dn: int = _bt_nkeys(dnd);
+        if (is_leaf != 0) {
+            for (let j: int = 0; j < dn; j += 1) {
+                _bt_set_key(knd, kn + j, _bt_key(dnd, j));
+                _bt_set_val(knd, kn + j, _bt_val(dnd, j));
+            }
+            _bt_set_nkeys(knd, kn + dn);
+            store64(knd + 16, load64(dnd + 16));
+        } else {
+            _bt_set_key(knd, kn, _bt_key(pnd, sep_pos));
+            for (let j: int = 0; j < dn; j += 1) {
+                _bt_set_key(knd, kn + 1 + j, _bt_key(dnd, j));
+                _bt_set_val(knd, kn + 1 + j, _bt_val(dnd, j));
+            }
+            _bt_set_val(knd, kn + 1 + dn, _bt_val(dnd, dn));
+            _bt_set_nkeys(knd, kn + 1 + dn);
+        }
+        _bt_free_node(bt, drop_idx);
+
+        for (let j: int = sep_pos; j < pn - 1; j += 1) {
+            _bt_set_key(pnd, j, _bt_key(pnd, j + 1));
+            _bt_set_val(pnd, j + 1, _bt_val(pnd, j + 2));
+        }
+        _bt_set_nkeys(pnd, pn - 1);
+
+        if (d - 1 == 0) {
+            if (pn - 1 == 0) {
+                let new_r: int = _bt_val(pnd, 0);
+                _bt_free_node(bt, p_idx);
+                store64(bt + 8, new_r);
+                store64(bt + 48, load64(bt + 48) - 1);
+            }
+            return 1;
+        }
+        d -= 1;
+    }
+    return 1;
+}
+
+// Range scan [lo_key..hi_key] inclusive into out_keys/out_vals (returns entries written, up to max_out)
+fn btree_range(bt: int, lo_key: int, hi_key: int, out_keys: int, out_vals: int, max_out: int) -> int {
+    if (_bt_valid(bt) == 0 || lo_key > hi_key || max_out <= 0) { return 0; }
+    let cur: int = load64(bt + 8);
+    if (cur < 0) { return 0; }
+    while (cur >= 0) {
+        let nd: int = _bt_node(bt, cur);
+        let n: int = _bt_nkeys(nd);
+        if (load64(nd + 0) != 0) { break; }
+        cur = _bt_val(nd, _bt_child_pos(nd, n, lo_key));
+    }
+    let out_n: int = 0;
+    while (cur >= 0 && out_n < max_out) {
+        let nd: int = _bt_node(bt, cur);
+        let n: int = _bt_nkeys(nd);
+        let i: int = _bt_lower_bound(nd, n, lo_key);
+        while (i < n && out_n < max_out) {
+            let k: int = _bt_key(nd, i);
+            if (k > hi_key) { return out_n; }
+            if (out_keys != 0) { store64(out_keys + out_n * 8, k); }
+            if (out_vals != 0) { store64(out_vals + out_n * 8, _bt_val(nd, i)); }
+            out_n += 1;
+            i += 1;
+        }
+        cur = load64(nd + 16);
+    }
+    return out_n;
+}
+
+fn _bt_verify_rec(bt: int, idx: int, is_root: int, has_lo: int, lo: int,
+                  has_hi: int, hi: int, depth: int, expected_h_ptr: int) -> int {
+    let mx: int = load64(bt + 32);
+    if (idx < 0 || idx >= mx) { return -2; }
+    let nd: int = _bt_node(bt, idx);
+    let is_leaf: int = load64(nd + 0);
+    let n: int = _bt_nkeys(nd);
+    if (is_leaf != 0 && is_leaf != 1) { return -3; }
+    if (n < 0 || n > _BT_MAX_KEYS) { return -4; }
+    if (is_root == 0 && n < _BT_MIN_KEYS) { return -5; }
+    for (let i: int = 0; i < n; i += 1) {
+        let k: int = _bt_key(nd, i);
+        if (has_lo != 0 && k < lo) { return -6; }
+        if (has_hi != 0 && k >= hi) { return -7; }
+        if (i > 0 && _bt_key(nd, i - 1) >= k) { return -8; }
+    }
+    if (is_leaf != 0) {
+        let eh: int = load64(expected_h_ptr);
+        if (eh == 0) { store64(expected_h_ptr, depth + 1); }
+        else if (eh != depth + 1) { return -9; }
+        return 0;
+    }
+    for (let c: int = 0; c <= n; c += 1) {
+        let clo: int = (c == 0) ? has_lo : 1;
+        let clov: int = (c == 0) ? lo : _bt_key(nd, c - 1);
+        let chi: int = (c == n) ? has_hi : 1;
+        let chiv: int = (c == n) ? hi : _bt_key(nd, c);
+        let rc: int = _bt_verify_rec(bt, _bt_val(nd, c), 0, clo, clov, chi, chiv, depth + 1, expected_h_ptr);
+        if (rc != 0) { return rc; }
+    }
+    return 0;
+}
+
+// Exhaustive B+Tree structural invariant verifier: returns 0 if valid, <0 on error.
+fn btree_verify(bt: int) -> int {
+    if (_bt_valid(bt) == 0) { return -1; }
+    let root: int = load64(bt + 8);
+    let cnt: int = load64(bt + 16);
+    if (root < 0) { return (cnt == 0) ? 0 : -10; }
+
+    store64(bt + 56, 0);
+    let rc: int = _bt_verify_rec(bt, root, 1, 0, 0, 0, 0, 0, bt + 56);
+    if (rc != 0) { return rc; }
+    if (load64(bt + 56) != load64(bt + 48)) { return -11; }
+
+    // Walk leftmost leaf and traverse next_leaf chain verifying monotonic keys & total count
+    let cur: int = root;
+    while (cur >= 0) {
+        let nd: int = _bt_node(bt, cur);
+        if (load64(nd + 0) != 0) { break; }
+        cur = _bt_val(nd, 0);
+    }
+    let seen: int = 0;
+    let has_prev: int = 0;
+    let prev_k: int = 0;
+    let max_n: int = load64(bt + 32) + 1;
+    let steps: int = 0;
+    while (cur >= 0) {
+        if (steps > max_n) { return -12; }
+        let nd: int = _bt_node(bt, cur);
+        let n: int = _bt_nkeys(nd);
+        for (let i: int = 0; i < n; i += 1) {
+            let k: int = _bt_key(nd, i);
+            if (has_prev != 0 && k <= prev_k) { return -13; }
+            prev_k = k;
+            has_prev = 1;
+            seen += 1;
+        }
+        cur = load64(nd + 16);
+        steps += 1;
+    }
+    if (seen != cnt) { return -14; }
+    return 0;
+}

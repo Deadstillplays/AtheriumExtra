@@ -1,0 +1,340 @@
+// kv.athlib — Pure-Atherium Transactional In-Memory KV Store + CRC32 WAL & Snapshot
+// Open-addressed linear-probing table with tombstones, bounded keys/values, and verified WAL replay.
+
+use alloc;
+
+const KV_WAL_OP_PUT    = 1;
+const KV_WAL_OP_DEL    = 2;
+const KV_WAL_MAGIC     = 0x4B565731; // "KVW1"
+const KV_SNAP_MAGIC    = 0x4B565331; // "KVS1"
+
+const KV_SLOT_EMPTY    = 0;
+const KV_SLOT_USED     = 1;
+const KV_SLOT_TOMB     = 2;
+
+const KV_ENT_BYTES     = 48; // +0 state, +8 hash, +16 kptr, +24 klen, +32 vptr, +40 vlen
+
+struct KvStore {
+    heap: int,
+    slots: int,
+    cap: int,
+    count: int,
+    used: int
+}
+
+fn _kv_crc32(ptr: int, len: int) -> int {
+    let crc: int = 0xFFFFFFFF;
+    for (let i: int = 0; i < len; i += 1) {
+        crc = crc ^ (load8(ptr + i) & 255);
+        for (let b: int = 0; b < 8; b += 1) {
+            if (crc & 1) != 0 { crc = (crc >>> 1) ^ 0xEDB88320; }
+            else { crc = crc >>> 1; }
+        }
+    }
+    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+}
+
+fn _kv_fnv1a(ptr: int, len: int) -> int {
+    let h: int = 1469598103934665603;
+    for (let i: int = 0; i < len; i += 1) {
+        h = (h ^ (load8(ptr + i) & 255)) * 1099511628211;
+    }
+    return h;
+}
+
+fn _kv_wr32(p: int, v: int) {
+    store8(p + 0, v & 255);
+    store8(p + 1, (v >>> 8) & 255);
+    store8(p + 2, (v >>> 16) & 255);
+    store8(p + 3, (v >>> 24) & 255);
+}
+
+fn _kv_rd32(p: int) -> int {
+    return (load8(p + 0) & 255) | ((load8(p + 1) & 255) << 8) |
+           ((load8(p + 2) & 255) << 16) | ((load8(p + 3) & 255) << 24);
+}
+
+fn kv_open(h: int, init_cap_pow2: int) -> int {
+    if h == 0 { return 0; }
+    let cap: int = init_cap_pow2 < 16 ? 16 : init_cap_pow2;
+    if (cap & (cap - 1)) != 0 {
+        let p2: int = 16;
+        while p2 < cap && p2 < 1048576 { p2 = p2 * 2; }
+        cap = p2;
+    }
+    let kv: *KvStore = heap_alloc(h, 40);
+    if kv == 0 { return 0; }
+    let slots: int = heap_alloc(h, cap * KV_ENT_BYTES);
+    if slots == 0 { heap_free(h, kv); return 0; }
+    mem_fill(slots, cap * KV_ENT_BYTES, 0);
+    kv.heap = h;
+    kv.slots = slots;
+    kv.cap = cap;
+    kv.count = 0;
+    kv.used = 0;
+    return kv;
+}
+
+fn kv_close(kv_ptr: int) {
+    if kv_ptr == 0 { return; }
+    let kv: *KvStore = kv_ptr;
+    let h: int = kv.heap;
+    for (let i: int = 0; i < kv.cap; i += 1) {
+        let sp: int = kv.slots + i * KV_ENT_BYTES;
+        if load64(sp + 0) == KV_SLOT_USED {
+            let kp: int = load64(sp + 16);
+            let vp: int = load64(sp + 32);
+            if kp != 0 { heap_free(h, kp); }
+            if vp != 0 { heap_free(h, vp); }
+        }
+    }
+    heap_free(h, kv.slots);
+    heap_free(h, kv_ptr);
+}
+
+fn kv_count(kv_ptr: int) -> int {
+    if kv_ptr == 0 { return 0; }
+    let kv: *KvStore = kv_ptr;
+    return kv.count;
+}
+
+fn _kv_rehash(kv: *KvStore, new_cap: int) -> int {
+    let nslots: int = heap_alloc(kv.heap, new_cap * KV_ENT_BYTES);
+    if nslots == 0 { return -1; }
+    mem_fill(nslots, new_cap * KV_ENT_BYTES, 0);
+    let mask: int = new_cap - 1;
+    let oslots: int = kv.slots;
+    let ocap: int = kv.cap;
+    let cnt: int = 0;
+    for (let i: int = 0; i < ocap; i += 1) {
+        let sp: int = oslots + i * KV_ENT_BYTES;
+        if load64(sp + 0) == KV_SLOT_USED {
+            let hsh: int = load64(sp + 8);
+            let idx: int = hsh & mask;
+            while load64(nslots + idx * KV_ENT_BYTES) == KV_SLOT_USED {
+                idx = (idx + 1) & mask;
+            }
+            mem_copy(nslots + idx * KV_ENT_BYTES, sp, KV_ENT_BYTES);
+            cnt += 1;
+        }
+    }
+    heap_free(kv.heap, oslots);
+    kv.slots = nslots;
+    kv.cap = new_cap;
+    kv.used = cnt;
+    kv.count = cnt;
+    return 0;
+}
+
+fn _kv_find_slot(kv: *KvStore, key: int, klen: int, hsh: int) -> int {
+    let mask: int = kv.cap - 1;
+    let idx: int = hsh & mask;
+    let first_tomb: int = -1;
+    for (let probe: int = 0; probe < kv.cap; probe += 1) {
+        let sp: int = kv.slots + idx * KV_ENT_BYTES;
+        let st: int = load64(sp + 0);
+        if st == KV_SLOT_EMPTY {
+            return (first_tomb >= 0) ? (-1 - first_tomb) : (-1 - idx);
+        }
+        if st == KV_SLOT_TOMB {
+            if first_tomb < 0 { first_tomb = idx; }
+        } else if load64(sp + 8) == hsh && load64(sp + 24) == klen {
+            if klen == 0 || mem_cmp(load64(sp + 16), key, klen) == 0 {
+                return idx;
+            }
+        }
+        idx = (idx + 1) & mask;
+    }
+    return (first_tomb >= 0) ? (-1 - first_tomb) : -99999999;
+}
+
+fn kv_put(kv_ptr: int, key: int, klen: int, val: int, vlen: int) -> int {
+    if kv_ptr == 0 || klen < 0 || vlen < 0 || (klen > 0 && key == 0) || (vlen > 0 && val == 0) { return -1; }
+    let kv: *KvStore = kv_ptr;
+    if (kv.used + 1) * 10 >= kv.cap * 7 {
+        if _kv_rehash(kv, kv.cap * 2) != 0 { return -1; }
+    }
+    let hsh: int = _kv_fnv1a(key, klen);
+    let pos: int = _kv_find_slot(kv, key, klen, hsh);
+    if pos >= 0 {
+        let sp: int = kv.slots + pos * KV_ENT_BYTES;
+        let nvp: int = heap_alloc(kv.heap, vlen + 1);
+        if nvp == 0 { return -1; }
+        if vlen > 0 { mem_copy(nvp, val, vlen); }
+        store8(nvp + vlen, 0);
+        let ovp: int = load64(sp + 32);
+        if ovp != 0 { heap_free(kv.heap, ovp); }
+        store64(sp + 32, nvp);
+        store64(sp + 40, vlen);
+        return 0;
+    }
+    let ins: int = -pos - 1;
+    if ins < 0 || ins >= kv.cap { return -1; }
+    let nkp: int = heap_alloc(kv.heap, klen + 1);
+    let nvp: int = heap_alloc(kv.heap, vlen + 1);
+    if nkp == 0 || nvp == 0 {
+        if nkp != 0 { heap_free(kv.heap, nkp); }
+        if nvp != 0 { heap_free(kv.heap, nvp); }
+        return -1;
+    }
+    if klen > 0 { mem_copy(nkp, key, klen); }
+    store8(nkp + klen, 0);
+    if vlen > 0 { mem_copy(nvp, val, vlen); }
+    store8(nvp + vlen, 0);
+    let sp: int = kv.slots + ins * KV_ENT_BYTES;
+    let was_empty: int = (load64(sp + 0) == KV_SLOT_EMPTY) ? 1 : 0;
+    store64(sp + 0, KV_SLOT_USED);
+    store64(sp + 8, hsh);
+    store64(sp + 16, nkp);
+    store64(sp + 24, klen);
+    store64(sp + 32, nvp);
+    store64(sp + 40, vlen);
+    kv.count += 1;
+    if was_empty != 0 { kv.used += 1; }
+    return 0;
+}
+
+// Look up `key[0..klen)`. Copies up to `out_cap` bytes to `out_val` (NUL-terminated if room).
+// Returns actual value length (>=0) if found, or -1 if missing / buffer too small.
+fn kv_get(kv_ptr: int, key: int, klen: int, out_val: int, out_cap: int) -> int {
+    if kv_ptr == 0 || klen < 0 || (klen > 0 && key == 0) { return -1; }
+    let kv: *KvStore = kv_ptr;
+    let pos: int = _kv_find_slot(kv, key, klen, _kv_fnv1a(key, klen));
+    if pos < 0 { return -1; }
+    let sp: int = kv.slots + pos * KV_ENT_BYTES;
+    let vlen: int = load64(sp + 40);
+    if out_val != 0 {
+        if vlen > out_cap { return -1; }
+        if vlen > 0 { mem_copy(out_val, load64(sp + 32), vlen); }
+        if vlen < out_cap { store8(out_val + vlen, 0); }
+    }
+    return vlen;
+}
+
+fn kv_del(kv_ptr: int, key: int, klen: int) -> int {
+    if kv_ptr == 0 || klen < 0 || (klen > 0 && key == 0) { return -1; }
+    let kv: *KvStore = kv_ptr;
+    let pos: int = _kv_find_slot(kv, key, klen, _kv_fnv1a(key, klen));
+    if pos < 0 { return -1; }
+    let sp: int = kv.slots + pos * KV_ENT_BYTES;
+    let kp: int = load64(sp + 16);
+    let vp: int = load64(sp + 32);
+    if kp != 0 { heap_free(kv.heap, kp); }
+    if vp != 0 { heap_free(kv.heap, vp); }
+    store64(sp + 0, KV_SLOT_TOMB);
+    store64(sp + 16, 0);
+    store64(sp + 32, 0);
+    kv.count -= 1;
+    return 0;
+}
+
+// -------------------- CRC32 Write-Ahead Log (WAL) -----------------------
+// WAL record format:
+//   +0..3   magic "KVW1" (u32 LE)
+//   +4      op (1=PUT, 2=DEL)
+//   +5..7   pad (0)
+//   +8..11  klen (u32 LE)
+//   +12..15 vlen (u32 LE)
+//   +16..   key[klen] || val[vlen] || crc32(bytes[0 .. 16+klen+vlen]) (u32 LE)
+
+fn _kv_wal_emit(op: int, key: int, klen: int, val: int, vlen: int,
+                wal_buf: int, wal_pos: int, wal_cap: int) -> int {
+    if wal_buf == 0 || wal_pos < 0 || klen < 0 || vlen < 0 { return -1; }
+    let rec_len: int = 20 + klen + vlen;
+    if rec_len < 20 || rec_len > wal_cap - wal_pos { return -1; }
+    let p: int = wal_buf + wal_pos;
+    _kv_wr32(p + 0, KV_WAL_MAGIC);
+    store8(p + 4, op & 255);
+    store8(p + 5, 0); store8(p + 6, 0); store8(p + 7, 0);
+    _kv_wr32(p + 8, klen);
+    _kv_wr32(p + 12, vlen);
+    if klen > 0 { mem_copy(p + 16, key, klen); }
+    if vlen > 0 { mem_copy(p + 16 + klen, val, vlen); }
+    let crc: int = _kv_crc32(p, 16 + klen + vlen);
+    _kv_wr32(p + 16 + klen + vlen, crc);
+    return wal_pos + rec_len;
+}
+
+fn kv_wal_append_put(key: int, klen: int, val: int, vlen: int, wal_buf: int, wal_pos: int, wal_cap: int) -> int {
+    return _kv_wal_emit(KV_WAL_OP_PUT, key, klen, val, vlen, wal_buf, wal_pos, wal_cap);
+}
+
+fn kv_wal_append_del(key: int, klen: int, wal_buf: int, wal_pos: int, wal_cap: int) -> int {
+    return _kv_wal_emit(KV_WAL_OP_DEL, key, klen, 0, 0, wal_buf, wal_pos, wal_cap);
+}
+
+// Replay WAL buffer into `kv_ptr`. Stops cleanly ONLY at exact end of valid records.
+// Returns number of records replayed (>=0), or -1 if a corrupt/truncated record is encountered.
+fn kv_wal_replay(kv_ptr: int, wal_buf: int, wal_len: int) -> int {
+    if kv_ptr == 0 || wal_buf == 0 || wal_len < 0 { return -1; }
+    let off: int = 0;
+    let applied: int = 0;
+    while off < wal_len {
+        if off + 20 > wal_len { return -1; }
+        let p: int = wal_buf + off;
+        if _kv_rd32(p + 0) != KV_WAL_MAGIC { return -1; }
+        let op: int = load8(p + 4) & 255;
+        let klen: int = _kv_rd32(p + 8);
+        let vlen: int = _kv_rd32(p + 12);
+        if klen < 0 || vlen < 0 || klen > 65536 || vlen > 1048576 { return -1; }
+        let rec_len: int = 20 + klen + vlen;
+        if rec_len > wal_len - off { return -1; }
+        let expect_crc: int = _kv_rd32(p + 16 + klen + vlen);
+        if _kv_crc32(p, 16 + klen + vlen) != expect_crc { return -1; }
+        if op == KV_WAL_OP_PUT {
+            if kv_put(kv_ptr, p + 16, klen, p + 16 + klen, vlen) != 0 { return -1; }
+        } else if op == KV_WAL_OP_DEL {
+            kv_del(kv_ptr, p + 16, klen);
+        } else {
+            return -1;
+        }
+        off += rec_len;
+        applied += 1;
+    }
+    return applied;
+}
+
+// Encode full KV store snapshot into `out_buf[0..out_cap)` with trailing CRC32.
+fn kv_snapshot_encode(kv_ptr: int, out_buf: int, out_cap: int) -> int {
+    if kv_ptr == 0 || out_buf == 0 || out_cap < 12 { return -1; }
+    let kv: *KvStore = kv_ptr;
+    _kv_wr32(out_buf + 0, KV_SNAP_MAGIC);
+    _kv_wr32(out_buf + 4, kv.count);
+    let pos: int = 8;
+    for (let i: int = 0; i < kv.cap; i += 1) {
+        let sp: int = kv.slots + i * KV_ENT_BYTES;
+        if load64(sp + 0) == KV_SLOT_USED {
+            let klen: int = load64(sp + 24);
+            let vlen: int = load64(sp + 40);
+            let need: int = 8 + klen + vlen;
+            if need + 4 > out_cap - pos { return -1; }
+            _kv_wr32(out_buf + pos + 0, klen);
+            _kv_wr32(out_buf + pos + 4, vlen);
+            if klen > 0 { mem_copy(out_buf + pos + 8, load64(sp + 16), klen); }
+            if vlen > 0 { mem_copy(out_buf + pos + 8 + klen, load64(sp + 32), vlen); }
+            pos += need;
+        }
+    }
+    if pos + 4 > out_cap { return -1; }
+    _kv_wr32(out_buf + pos, _kv_crc32(out_buf, pos));
+    return pos + 4;
+}
+
+fn kv_snapshot_decode(kv_ptr: int, buf: int, len: int) -> int {
+    if kv_ptr == 0 || buf == 0 || len < 12 { return -1; }
+    if _kv_rd32(buf + 0) != KV_SNAP_MAGIC { return -1; }
+    let body_len: int = len - 4;
+    if _kv_crc32(buf, body_len) != _kv_rd32(buf + body_len) { return -1; }
+    let cnt: int = _kv_rd32(buf + 4);
+    let pos: int = 8;
+    for (let i: int = 0; i < cnt; i += 1) {
+        if pos + 8 > body_len { return -1; }
+        let klen: int = _kv_rd32(buf + pos + 0);
+        let vlen: int = _kv_rd32(buf + pos + 4);
+        if klen < 0 || vlen < 0 || 8 + klen + vlen > body_len - pos { return -1; }
+        if kv_put(kv_ptr, buf + pos + 8, klen, buf + pos + 8 + klen, vlen) != 0 { return -1; }
+        pos += 8 + klen + vlen;
+    }
+    if pos != body_len { return -1; }
+    return cnt;
+}

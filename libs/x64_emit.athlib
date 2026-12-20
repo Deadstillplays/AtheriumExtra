@@ -1,0 +1,329 @@
+// x64_emit.athlib — Pure-Atherium x86-64 machine-code emitter & payload kit.
+// Context layout (32 bytes at `ctx`):
+//   +0  buf (guest byte buffer pointer)
+//   +8  pos (current byte length)
+//   +16 cap (buffer capacity in bytes)
+//   +24 err (0 = ok, 1 = overflow / invalid argument)
+
+const X64_CTX_BYTES = 32;
+
+const X64_RAX = 0;
+const X64_RCX = 1;
+const X64_RDX = 2;
+const X64_RBX = 3;
+const X64_RSP = 4;
+const X64_RBP = 5;
+const X64_RSI = 6;
+const X64_RDI = 7;
+const X64_R8  = 8;
+const X64_R9  = 9;
+const X64_R10 = 10;
+const X64_R11 = 11;
+const X64_R12 = 12;
+const X64_R13 = 13;
+const X64_R14 = 14;
+const X64_R15 = 15;
+
+// x86 condition code low nibbles (for 0F 80+cc)
+const X64_CC_O  = 0;
+const X64_CC_NO = 1;
+const X64_CC_B  = 2;
+const X64_CC_AE = 3;
+const X64_CC_E  = 4;
+const X64_CC_NE = 5;
+const X64_CC_BE = 6;
+const X64_CC_A  = 7;
+const X64_CC_S  = 8;
+const X64_CC_NS = 9;
+const X64_CC_L  = 12;
+const X64_CC_GE = 13;
+const X64_CC_LE = 14;
+const X64_CC_G  = 15;
+
+fn x64_init(ctx: int, buf: int, cap: int) -> int {
+    if (ctx <= 0 || buf <= 0 || cap < 0) { return -1; }
+    store64(ctx + 0, buf);
+    store64(ctx + 8, 0);
+    store64(ctx + 16, cap);
+    store64(ctx + 24, 0);
+    return 0;
+}
+
+fn x64_len(ctx: int) -> int {
+    if (ctx <= 0) { return 0; }
+    return load64(ctx + 8);
+}
+
+fn x64_ok(ctx: int) -> int {
+    if (ctx <= 0) { return 0; }
+    return (load64(ctx + 24) == 0) ? 1 : 0;
+}
+
+fn _x64_need(ctx: int, n: int) -> int {
+    if (ctx <= 0 || n < 0) { return 0; }
+    if (load64(ctx + 24) != 0) { return 0; }
+    let pos: int = load64(ctx + 8);
+    let cap: int = load64(ctx + 16);
+    if (pos < 0 || n > cap - pos) {
+        store64(ctx + 24, 1);
+        return 0;
+    }
+    return 1;
+}
+
+fn x64_u8(ctx: int, v: int) {
+    if (_x64_need(ctx, 1) == 0) { return; }
+    let buf: int = load64(ctx + 0);
+    let pos: int = load64(ctx + 8);
+    store8(buf + pos, v & 255);
+    store64(ctx + 8, pos + 1);
+}
+
+fn x64_u16(ctx: int, v: int) {
+    if (_x64_need(ctx, 2) == 0) { return; }
+    let buf: int = load64(ctx + 0);
+    let pos: int = load64(ctx + 8);
+    store8(buf + pos + 0, v & 255);
+    store8(buf + pos + 1, (v >>> 8) & 255);
+    store64(ctx + 8, pos + 2);
+}
+
+fn x64_u32(ctx: int, v: int) {
+    if (_x64_need(ctx, 4) == 0) { return; }
+    let buf: int = load64(ctx + 0);
+    let pos: int = load64(ctx + 8);
+    store32(buf + pos, v);
+    store64(ctx + 8, pos + 4);
+}
+
+fn x64_u64(ctx: int, v: int) {
+    if (_x64_need(ctx, 8) == 0) { return; }
+    let buf: int = load64(ctx + 0);
+    let pos: int = load64(ctx + 8);
+    store32(buf + pos, v);
+    store32(buf + pos + 4, v >>> 32);
+    store64(ctx + 8, pos + 8);
+}
+
+fn x64_bytes(ctx: int, src: int, n: int) {
+    if (n <= 0) { return; }
+    if (_x64_need(ctx, n) == 0) { return; }
+    let buf: int = load64(ctx + 0);
+    let pos: int = load64(ctx + 8);
+    mem_copy(buf + pos, src, n);
+    store64(ctx + 8, pos + n);
+}
+
+fn _x64_rex(w: int, r: int, x: int, b: int) -> int {
+    return 0x40 | (w != 0 ? 8 : 0) | ((r & 8) != 0 ? 4 : 0) | ((x & 8) != 0 ? 2 : 0) | ((b & 8) != 0 ? 1 : 0);
+}
+
+fn _x64_modrr(reg: int, rm: int) -> int {
+    return 0xC0 | ((reg & 7) << 3) | (rm & 7);
+}
+
+fn x64_patch_rel32(ctx: int, rel_off: int, target_off: int) -> int {
+    if (ctx <= 0 || load64(ctx + 24) != 0) { return -1; }
+    let pos: int = load64(ctx + 8);
+    if (rel_off < 0 || rel_off + 4 > pos) { return -1; }
+    let disp: int = target_off - (rel_off + 4);
+    if (disp < -2147483648 || disp > 2147483647) { return -1; }
+    let buf: int = load64(ctx + 0);
+    store32(buf + rel_off, disp);
+    return 0;
+}
+
+fn x64_nop(ctx: int)     { x64_u8(ctx, 0x90); }
+fn x64_ret(ctx: int)     { x64_u8(ctx, 0xC3); }
+fn x64_int3(ctx: int)    { x64_u8(ctx, 0xCC); }
+fn x64_ud2(ctx: int)     { x64_u8(ctx, 0x0F); x64_u8(ctx, 0x0B); }
+fn x64_syscall(ctx: int) { x64_u8(ctx, 0x0F); x64_u8(ctx, 0x05); }
+
+fn x64_push(ctx: int, reg: int) {
+    if ((reg & 8) != 0) { x64_u8(ctx, 0x41); }
+    x64_u8(ctx, 0x50 | (reg & 7));
+}
+
+fn x64_pop(ctx: int, reg: int) {
+    if ((reg & 8) != 0) { x64_u8(ctx, 0x41); }
+    x64_u8(ctx, 0x58 | (reg & 7));
+}
+
+fn x64_mov_rr(ctx: int, dst: int, src: int) {
+    x64_u8(ctx, _x64_rex(1, src, 0, dst));
+    x64_u8(ctx, 0x89);
+    x64_u8(ctx, _x64_modrr(src, dst));
+}
+
+fn x64_mov_ri32(ctx: int, dst: int, imm32: int) {
+    if (imm32 < 0) {
+        x64_u8(ctx, _x64_rex(1, 0, 0, dst));
+        x64_u8(ctx, 0xC7);
+        x64_u8(ctx, _x64_modrr(0, dst));
+        x64_u32(ctx, imm32);
+    } else {
+        if ((dst & 8) != 0) { x64_u8(ctx, 0x41); }
+        x64_u8(ctx, 0xB8 | (dst & 7));
+        x64_u32(ctx, imm32);
+    }
+}
+
+fn x64_mov_ri64(ctx: int, dst: int, imm64: int) {
+    x64_u8(ctx, _x64_rex(1, 0, 0, dst));
+    x64_u8(ctx, 0xB8 | (dst & 7));
+    x64_u64(ctx, imm64);
+}
+
+fn x64_add_rr(ctx: int, dst: int, src: int) {
+    x64_u8(ctx, _x64_rex(1, src, 0, dst));
+    x64_u8(ctx, 0x01);
+    x64_u8(ctx, _x64_modrr(src, dst));
+}
+
+fn x64_sub_rr(ctx: int, dst: int, src: int) {
+    x64_u8(ctx, _x64_rex(1, src, 0, dst));
+    x64_u8(ctx, 0x29);
+    x64_u8(ctx, _x64_modrr(src, dst));
+}
+
+fn x64_xor_rr(ctx: int, dst: int, src: int) {
+    x64_u8(ctx, _x64_rex(1, src, 0, dst));
+    x64_u8(ctx, 0x31);
+    x64_u8(ctx, _x64_modrr(src, dst));
+}
+
+fn x64_cmp_rr(ctx: int, a: int, b: int) {
+    x64_u8(ctx, _x64_rex(1, b, 0, a));
+    x64_u8(ctx, 0x39);
+    x64_u8(ctx, _x64_modrr(b, a));
+}
+
+fn x64_add_ri32(ctx: int, dst: int, imm32: int) {
+    x64_u8(ctx, _x64_rex(1, 0, 0, dst));
+    x64_u8(ctx, 0x81);
+    x64_u8(ctx, _x64_modrr(0, dst));
+    x64_u32(ctx, imm32);
+}
+
+fn x64_sub_ri32(ctx: int, dst: int, imm32: int) {
+    x64_u8(ctx, _x64_rex(1, 0, 0, dst));
+    x64_u8(ctx, 0x81);
+    x64_u8(ctx, _x64_modrr(5, dst));
+    x64_u32(ctx, imm32);
+}
+
+fn x64_cmp_ri32(ctx: int, reg: int, imm32: int) {
+    x64_u8(ctx, _x64_rex(1, 0, 0, reg));
+    x64_u8(ctx, 0x81);
+    x64_u8(ctx, _x64_modrr(7, reg));
+    x64_u32(ctx, imm32);
+}
+
+fn x64_lea_rip(ctx: int, dst: int, disp32: int) -> int {
+    x64_u8(ctx, _x64_rex(1, dst, 0, 0));
+    x64_u8(ctx, 0x8D);
+    x64_u8(ctx, 0x05 | ((dst & 7) << 3));
+    let off: int = x64_len(ctx);
+    x64_u32(ctx, disp32);
+    return off;
+}
+
+fn x64_mov_rm_rip(ctx: int, dst: int, disp32: int) -> int {
+    x64_u8(ctx, _x64_rex(1, dst, 0, 0));
+    x64_u8(ctx, 0x8B);
+    x64_u8(ctx, 0x05 | ((dst & 7) << 3));
+    let off: int = x64_len(ctx);
+    x64_u32(ctx, disp32);
+    return off;
+}
+
+fn x64_jmp_rel32(ctx: int, disp32: int) -> int {
+    x64_u8(ctx, 0xE9);
+    let off: int = x64_len(ctx);
+    x64_u32(ctx, disp32);
+    return off;
+}
+
+fn x64_jcc_rel32(ctx: int, cc: int, disp32: int) -> int {
+    x64_u8(ctx, 0x0F);
+    x64_u8(ctx, 0x80 | (cc & 15));
+    let off: int = x64_len(ctx);
+    x64_u32(ctx, disp32);
+    return off;
+}
+
+fn x64_call_rel32(ctx: int, disp32: int) -> int {
+    x64_u8(ctx, 0xE8);
+    let off: int = x64_len(ctx);
+    x64_u32(ctx, disp32);
+    return off;
+}
+
+fn x64_call_rip_mem(ctx: int, disp32: int) -> int {
+    x64_u8(ctx, 0xFF);
+    x64_u8(ctx, 0x15);
+    let off: int = x64_len(ctx);
+    x64_u32(ctx, disp32);
+    return off;
+}
+
+// Emit standalone Linux x86-64 sys_exit(code) stub
+fn x64_emit_linux_exit(ctx: int, code: int) {
+    x64_mov_ri32(ctx, X64_RDI, code);
+    x64_mov_ri32(ctx, X64_RAX, 60);
+    x64_syscall(ctx);
+}
+
+// Emit self-contained PIC Linux x86-64 payload: write(1, msg, len) + exit(code)
+fn x64_emit_linux_write_exit(ctx: int, msg_str: str, code: int) -> int {
+    let n: int = str_len(msg_str);
+    if (n < 0) { return -1; }
+    let lea_off: int = x64_lea_rip(ctx, X64_RSI, 0);
+    x64_mov_ri32(ctx, X64_RDI, 1);
+    x64_mov_ri32(ctx, X64_RDX, n);
+    x64_mov_ri32(ctx, X64_RAX, 1);
+    x64_syscall(ctx);
+    x64_emit_linux_exit(ctx, code);
+    let msg_off: int = x64_len(ctx);
+    x64_bytes(ctx, msg_str, n);
+    if (x64_patch_rel32(ctx, lea_off, msg_off) != 0) { return -1; }
+    return (x64_ok(ctx) != 0) ? 0 : -1;
+}
+
+// Emit Windows x64 console payload calling KERNEL32 IAT slots at fixed RVAs:
+//   GetStdHandle(-11) -> WriteFile(h, msg, len, &written, 0) -> ExitProcess(code)
+fn x64_emit_win64_write_exit(ctx: int, iat_getstdhandle_rva: int,
+                             iat_writefile_rva: int, iat_exitproc_rva: int,
+                             code_rva: int, msg_str: str, exit_code: int) -> int {
+    let n: int = str_len(msg_str);
+    if (n < 0) { return -1; }
+    // Allocate 56 bytes stack frame so (RSP % 16 == 0) before every Win64 call:
+    //   [rsp+0..31] shadow space, [rsp+32..39] arg5 (lpOverlapped), [rsp+40..47] written
+    x64_u8(ctx, 0x48); x64_u8(ctx, 0x83); x64_u8(ctx, 0xEC); x64_u8(ctx, 56); // sub rsp, 56
+    x64_mov_ri32(ctx, X64_RCX, -11); // STD_OUTPUT_HANDLE
+    let c1: int = x64_call_rip_mem(ctx, 0);
+    let c1_end: int = x64_len(ctx);
+    x64_mov_rr(ctx, X64_RCX, X64_RAX);
+    let lea_msg: int = x64_lea_rip(ctx, X64_RDX, 0);
+    x64_mov_ri32(ctx, X64_R8, n);
+    // lea r9, [rsp + 40]
+    x64_u8(ctx, 0x4C); x64_u8(ctx, 0x8D); x64_u8(ctx, 0x4C); x64_u8(ctx, 0x24); x64_u8(ctx, 40);
+    // mov qword ptr [rsp + 32], 0
+    x64_u8(ctx, 0x48); x64_u8(ctx, 0xC7); x64_u8(ctx, 0x44); x64_u8(ctx, 0x24); x64_u8(ctx, 32);
+    x64_u32(ctx, 0);
+    let c2: int = x64_call_rip_mem(ctx, 0);
+    let c2_end: int = x64_len(ctx);
+    x64_mov_ri32(ctx, X64_RCX, exit_code);
+    let c3: int = x64_call_rip_mem(ctx, 0);
+    let c3_end: int = x64_len(ctx);
+    x64_ud2(ctx);
+    let msg_off: int = x64_len(ctx);
+    x64_bytes(ctx, msg_str, n);
+    if (x64_ok(ctx) == 0) { return -1; }
+    let buf: int = load64(ctx + 0);
+    store32(buf + c1, iat_getstdhandle_rva - (code_rva + c1_end));
+    store32(buf + c2, iat_writefile_rva - (code_rva + c2_end));
+    store32(buf + c3, iat_exitproc_rva - (code_rva + c3_end));
+    if (x64_patch_rel32(ctx, lea_msg, msg_off) != 0) { return -1; }
+    return 0;
+}

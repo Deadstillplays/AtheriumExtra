@@ -186,17 +186,19 @@ fn mat4_scale(m: int, sx: float, sy: float, sz: float) {
     store_f64(m + 15 * 8, 1.0);
 }
 
-// dst = a * b (dst must not alias a or b)
+// dst = a * b (alias-safe even when dst == a or dst == b)
 fn mat4_mul(dst: int, a: int, b: int) {
+    let tmp: u8[128];
     for (let col: int = 0; col < 4; col += 1) {
         for (let row: int = 0; row < 4; row += 1) {
             let sum: float = 0.0;
             for (let k: int = 0; k < 4; k += 1) {
                 sum = sum + load_f64(a + (k * 4 + row) * 8) * load_f64(b + (col * 4 + k) * 8);
             }
-            store_f64(dst + (col * 4 + row) * 8, sum);
+            store_f64(tmp + (col * 4 + row) * 8, sum);
         }
     }
+    mem_copy(dst, tmp, 128);
 }
 
 // Transform a 3D point (w=1) by a 4x4 matrix

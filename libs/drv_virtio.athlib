@@ -1,0 +1,255 @@
+// drv_virtio.athlib — Pure-Atherium VirtIO 1.0 Split Virtqueue & MMIO v2 Transport Kit
+// Implements VirtIO 1.0+ Split Virtqueue descriptor/avail/used rings + MMIO v2 handshake.
+
+const VIRTIO_MMIO_MAGIC_VALUE    = 0x74726976; // "virt"
+const VIRTIO_MMIO_MAGIC_OFF      = 0x000;
+const VIRTIO_MMIO_VERSION_OFF    = 0x004;
+const VIRTIO_MMIO_DEVICE_ID_OFF  = 0x008;
+const VIRTIO_MMIO_VENDOR_ID_OFF  = 0x00C;
+const VIRTIO_MMIO_DEV_FEAT_OFF   = 0x010;
+const VIRTIO_MMIO_DEV_FSEL_OFF   = 0x014;
+const VIRTIO_MMIO_DRV_FEAT_OFF   = 0x020;
+const VIRTIO_MMIO_DRV_FSEL_OFF   = 0x024;
+const VIRTIO_MMIO_Q_SEL_OFF      = 0x030;
+const VIRTIO_MMIO_Q_NUM_MAX_OFF  = 0x034;
+const VIRTIO_MMIO_Q_NUM_OFF      = 0x038;
+const VIRTIO_MMIO_Q_READY_OFF    = 0x044;
+const VIRTIO_MMIO_Q_NOTIFY_OFF   = 0x050;
+const VIRTIO_MMIO_IRQ_STAT_OFF   = 0x060;
+const VIRTIO_MMIO_IRQ_ACK_OFF    = 0x064;
+const VIRTIO_MMIO_STATUS_OFF     = 0x070;
+const VIRTIO_MMIO_Q_DESC_LO_OFF  = 0x080;
+const VIRTIO_MMIO_Q_DESC_HI_OFF  = 0x084;
+const VIRTIO_MMIO_Q_AVAIL_LO_OFF = 0x090;
+const VIRTIO_MMIO_Q_AVAIL_HI_OFF = 0x094;
+const VIRTIO_MMIO_Q_USED_LO_OFF  = 0x0A0;
+const VIRTIO_MMIO_Q_USED_HI_OFF  = 0x0A4;
+
+const VIRTIO_STATUS_ACK          = 1;
+const VIRTIO_STATUS_DRIVER       = 2;
+const VIRTIO_STATUS_DRIVER_OK    = 4;
+const VIRTIO_STATUS_FEATURES_OK  = 8;
+const VIRTIO_STATUS_FAILED       = 128;
+
+const VRING_DESC_F_NEXT          = 1;
+const VRING_DESC_F_WRITE         = 2;
+const VRING_DESC_F_INDIRECT      = 4;
+
+// Split virtqueue state.
+// Caller supplies backing buffers:
+//   desc_base:  q_size * 16 bytes (aligned to 16)
+//   avail_base: 6 + q_size * 2 bytes (aligned to 2)
+//   used_base:  6 + q_size * 8 bytes (aligned to 4)
+//   next_free:  q_size * 2 bytes (free-list array, 0xFFFF = end)
+struct VirtQueue {
+    q_size: int,
+    mask: int,
+    desc_base: int,
+    avail_base: int,
+    used_base: int,
+    next_free: int,
+    free_head: int,
+    num_free: int,
+    avail_idx: int,
+    last_used_idx: int,
+    notify_addr: int,
+    q_index: int
+}
+
+fn virtq_desc_bytes(q_size: int) -> int  { return q_size * 16; }
+fn virtq_avail_bytes(q_size: int) -> int { return 6 + q_size * 2; }
+fn virtq_used_bytes(q_size: int) -> int  { return 6 + q_size * 8; }
+
+fn virtq_init(vq: *VirtQueue, q_index: int, q_size: int,
+              desc_base: int, avail_base: int, used_base: int,
+              next_free_arr: int, notify_addr: int) -> int {
+    if vq == 0 || q_size < 2 || q_size > 32768 || (q_size & (q_size - 1)) != 0 { return -1; }
+    if desc_base == 0 || avail_base == 0 || used_base == 0 || next_free_arr == 0 { return -1; }
+    vq.q_size = q_size;
+    vq.mask = q_size - 1;
+    vq.desc_base = desc_base;
+    vq.avail_base = avail_base;
+    vq.used_base = used_base;
+    vq.next_free = next_free_arr;
+    vq.free_head = 0;
+    vq.num_free = q_size;
+    vq.avail_idx = 0;
+    vq.last_used_idx = 0;
+    vq.notify_addr = notify_addr;
+    vq.q_index = q_index;
+
+    mem_fill(desc_base, q_size * 16, 0);
+    mem_fill(avail_base, 6 + q_size * 2, 0);
+    mem_fill(used_base, 6 + q_size * 8, 0);
+    for (let i: int = 0; i < q_size; i += 1) {
+        let nxt = (i + 1 < q_size) ? (i + 1) : 0xFFFF;
+        store16(next_free_arr + i * 2, nxt);
+    }
+    mem_fence();
+    return 0;
+}
+
+fn virtq_alloc_desc(vq: *VirtQueue) -> int {
+    if vq == 0 || vq.num_free <= 0 || vq.free_head >= vq.q_size { return -1; }
+    let idx = vq.free_head;
+    vq.free_head = load16(vq.next_free + idx * 2) & 0xFFFF;
+    vq.num_free -= 1;
+    return idx;
+}
+
+fn virtq_free_desc(vq: *VirtQueue, idx: int) -> int {
+    if vq == 0 || idx < 0 || idx >= vq.q_size || vq.num_free >= vq.q_size { return -1; }
+    store16(vq.next_free + idx * 2, vq.free_head);
+    vq.free_head = idx;
+    vq.num_free += 1;
+    return 0;
+}
+
+fn virtq_free_chain(vq: *VirtQueue, head_idx: int) -> int {
+    if vq == 0 || head_idx < 0 || head_idx >= vq.q_size { return -1; }
+    let cur = head_idx;
+    let freed = 0;
+    while cur >= 0 && cur < vq.q_size && freed < vq.q_size {
+        let dp = vq.desc_base + cur * 16;
+        let flags = load16(dp + 12) & 0xFFFF;
+        let nxt = load16(dp + 14) & 0xFFFF;
+        if virtq_free_desc(vq, cur) != 0 { return -1; }
+        freed += 1;
+        if (flags & VRING_DESC_F_NEXT) == 0 { break; }
+        cur = nxt;
+    }
+    return freed;
+}
+
+fn _virtq_publish_avail(vq: *VirtQueue, head_idx: int) {
+    let slot = vq.avail_idx & vq.mask;
+    store16(vq.avail_base + 4 + slot * 2, head_idx & 0xFFFF);
+    mem_fence();
+    vq.avail_idx = (vq.avail_idx + 1) & 0xFFFF;
+    store16(vq.avail_base + 2, vq.avail_idx);
+    mem_fence();
+}
+
+fn virtq_kick(vq: *VirtQueue) {
+    if vq == 0 || vq.notify_addr == 0 { return; }
+    mem_fence();
+    mmio_write32(vq.notify_addr, vq.q_index);
+}
+
+// Submit a single buffer descriptor and publish it to the available ring.
+// Returns descriptor head index (>=0) or -1 if queue is full.
+fn virtq_submit_buf(vq: *VirtQueue, buf_addr: int, len: int, flags: int) -> int {
+    if vq == 0 || len < 0 || len > 0xFFFFFFFF { return -1; }
+    let head = virtq_alloc_desc(vq);
+    if head < 0 { return -1; }
+    let dp = vq.desc_base + head * 16;
+    store64(dp + 0, buf_addr);
+    store32(dp + 8, len & 0xFFFFFFFF);
+    store16(dp + 12, flags & (~VRING_DESC_F_NEXT));
+    store16(dp + 14, 0);
+    _virtq_publish_avail(vq, head);
+    return head;
+}
+
+// Submit a chained list of `count` descriptors.
+// `addrs[i]`, `lens[i]`, `flags_arr[i]` are arrays of 64-bit ints.
+// Returns head descriptor index (>=0) or -1 if insufficient descriptors.
+fn virtq_submit_chain(vq: *VirtQueue, addrs: int, lens: int, flags_arr: int, count: int) -> int {
+    if vq == 0 || count <= 0 || count > vq.num_free { return -1; }
+    if addrs == 0 || lens == 0 || flags_arr == 0 { return -1; }
+    let head = -1;
+    let prev = -1;
+    for (let i: int = 0; i < count; i += 1) {
+        let dlen = load64(lens + i * 8);
+        if dlen < 0 || dlen > 0xFFFFFFFF {
+            if head >= 0 { virtq_free_chain(vq, head); }
+            return -1;
+        }
+        let idx = virtq_alloc_desc(vq);
+        if idx < 0 {
+            if head >= 0 { virtq_free_chain(vq, head); }
+            return -1;
+        }
+        if head < 0 { head = idx; }
+        if prev >= 0 {
+            let pdp = vq.desc_base + prev * 16;
+            store16(pdp + 14, idx & 0xFFFF);
+        }
+        let dp = vq.desc_base + idx * 16;
+        let fl = load64(flags_arr + i * 8) & (~VRING_DESC_F_NEXT);
+        if i + 1 < count { fl = fl | VRING_DESC_F_NEXT; }
+        store64(dp + 0, load64(addrs + i * 8));
+        store32(dp + 8, dlen & 0xFFFFFFFF);
+        store16(dp + 12, fl & 0xFFFF);
+        store16(dp + 14, 0);
+        prev = idx;
+    }
+    _virtq_publish_avail(vq, head);
+    return head;
+}
+
+// Poll one completed element from the device Used ring.
+// Returns 1 if an element was popped (stores id -> out_id_ptr, len -> out_len_ptr), 0 if none.
+fn virtq_poll_used(vq: *VirtQueue, out_id_ptr: int, out_len_ptr: int) -> int {
+    if vq == 0 { return -1; }
+    mem_fence();
+    let dev_idx = load16(vq.used_base + 2) & 0xFFFF;
+    if dev_idx == (vq.last_used_idx & 0xFFFF) { return 0; }
+    mem_fence();
+    let slot = vq.last_used_idx & vq.mask;
+    let ep = vq.used_base + 4 + slot * 8;
+    let id = load32(ep + 0) & 0xFFFFFFFF;
+    let wlen = load32(ep + 4) & 0xFFFFFFFF;
+    if out_id_ptr != 0 { store64(out_id_ptr, id); }
+    if out_len_ptr != 0 { store64(out_len_ptr, wlen); }
+    vq.last_used_idx = (vq.last_used_idx + 1) & 0xFFFF;
+    mem_fence();
+    return 1;
+}
+
+// VirtIO MMIO v2 initialization handshake + queue binding.
+// Returns negotiated features (>=0) or -1 on error.
+fn virtio_mmio_init_device(mmio_base: int, drv_features_lo: int) -> int {
+    if mmio_base == 0 { return -1; }
+    let magic = mmio_read32(mmio_base + VIRTIO_MMIO_MAGIC_OFF);
+    if magic != VIRTIO_MMIO_MAGIC_VALUE { return -1; }
+    let ver = mmio_read32(mmio_base + VIRTIO_MMIO_VERSION_OFF);
+    if ver < 2 { return -1; }
+    let dev_id = mmio_read32(mmio_base + VIRTIO_MMIO_DEVICE_ID_OFF);
+    if dev_id == 0 { return -1; }
+
+    mmio_write32(mmio_base + VIRTIO_MMIO_STATUS_OFF, 0);
+    mem_fence();
+    mmio_write32(mmio_base + VIRTIO_MMIO_STATUS_OFF, VIRTIO_STATUS_ACK);
+    mmio_write32(mmio_base + VIRTIO_MMIO_STATUS_OFF, VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);
+    mmio_write32(mmio_base + VIRTIO_MMIO_DEV_FSEL_OFF, 0);
+    let dev_f0 = mmio_read32(mmio_base + VIRTIO_MMIO_DEV_FEAT_OFF);
+    let neg_f0 = dev_f0 & (drv_features_lo & 0xFFFFFFFF);
+    mmio_write32(mmio_base + VIRTIO_MMIO_DRV_FSEL_OFF, 0);
+    mmio_write32(mmio_base + VIRTIO_MMIO_DRV_FEAT_OFF, neg_f0);
+    mmio_write32(mmio_base + VIRTIO_MMIO_STATUS_OFF,
+                 VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK);
+    let st = mmio_read32(mmio_base + VIRTIO_MMIO_STATUS_OFF);
+    if (st & VIRTIO_STATUS_FEATURES_OK) == 0 {
+        mmio_write32(mmio_base + VIRTIO_MMIO_STATUS_OFF, VIRTIO_STATUS_FAILED);
+        return -1;
+    }
+    return neg_f0;
+}
+
+fn virtio_mmio_bind_queue(mmio_base: int, vq: *VirtQueue) -> int {
+    if mmio_base == 0 || vq == 0 { return -1; }
+    mmio_write32(mmio_base + VIRTIO_MMIO_Q_SEL_OFF, vq.q_index);
+    let qmax = mmio_read32(mmio_base + VIRTIO_MMIO_Q_NUM_MAX_OFF);
+    if qmax <= 0 || vq.q_size > qmax { return -1; }
+    mmio_write32(mmio_base + VIRTIO_MMIO_Q_NUM_OFF, vq.q_size);
+    mmio_write32(mmio_base + VIRTIO_MMIO_Q_DESC_LO_OFF, vq.desc_base & 0xFFFFFFFF);
+    mmio_write32(mmio_base + VIRTIO_MMIO_Q_DESC_HI_OFF, (vq.desc_base >>> 32) & 0xFFFFFFFF);
+    mmio_write32(mmio_base + VIRTIO_MMIO_Q_AVAIL_LO_OFF, vq.avail_base & 0xFFFFFFFF);
+    mmio_write32(mmio_base + VIRTIO_MMIO_Q_AVAIL_HI_OFF, (vq.avail_base >>> 32) & 0xFFFFFFFF);
+    mmio_write32(mmio_base + VIRTIO_MMIO_Q_USED_LO_OFF, vq.used_base & 0xFFFFFFFF);
+    mmio_write32(mmio_base + VIRTIO_MMIO_Q_USED_HI_OFF, (vq.used_base >>> 32) & 0xFFFFFFFF);
+    mem_fence();
+    mmio_write32(mmio_base + VIRTIO_MMIO_Q_READY_OFF, 1);
+    return 0;
+}

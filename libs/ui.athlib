@@ -86,6 +86,8 @@ fn ui_max(a: int, b: int) -> int {
 }
 
 fn ui_abs(v: int) -> int {
+    let imin: int = -9223372036854775807 - 1;
+    if (v == imin) { return 9223372036854775807; }
     if (v < 0) { return 0 - v; }
     return v;
 }
@@ -99,10 +101,11 @@ fn ui_clamp(v: int, lo: int, hi: int) -> int {
 fn ui_isqrt(n: int) -> int {
     if (n <= 0) { return 0; }
     let x: int = n;
-    let y: int = (x + 1) / 2;
+    let y: int = (n >>> 1) + (n & 1);
     while (y < x) {
         x = y;
-        y = (x + n / x) / 2;
+        let nx: int = n / x;
+        y = (x >>> 1) + (nx >>> 1) + (((x & 1) + (nx & 1)) >>> 1);
     }
     return x;
 }

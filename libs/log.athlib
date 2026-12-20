@@ -45,20 +45,7 @@ fn log_set_sink(lg: int, sb: int)   { store64(lg + 16, sb); }
 fn log_count(lg: int) -> int        { return load64(lg + 24); }
 
 fn _log_append_int(h: int, sb: int, v: int) {
-    if (v == 0) { sb_push_char(h, sb, 48); return; }
-    let n: int = v;
-    if (n < 0) { sb_push_char(h, sb, 45); n = 0 - n; }
-    let tmp: int = heap_alloc(h, 24);
-    let len: int = 0;
-    while (n > 0 && len < 22) {
-        store8(tmp + len, 48 + (n % 10));
-        n = n / 10;
-        len += 1;
-    }
-    for (let i: int = len - 1; i >= 0; i -= 1) {
-        sb_push_char(h, sb, load8(tmp + i));
-    }
-    heap_free(h, tmp);
+    sb_append_int(h, sb, v);
 }
 
 fn _log_level_tag(lvl: int) -> int {

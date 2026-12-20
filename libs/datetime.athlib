@@ -116,7 +116,11 @@ fn dt_push_4d(h: int, sb: int, v: int) {
 fn dt_format_iso8601(h: int, unix_sec: int) -> int {
     let tmp: int = heap_alloc(h, DT_STRUCT_SIZE);
     let sb: int  = sb_new(h, 32);
-    if (tmp == 0 || sb == 0) { return sb; }
+    if (tmp == 0 || sb == 0) {
+        if (tmp != 0) { heap_free(h, tmp); }
+        if (sb != 0) { sb_free(h, sb); }
+        return 0;
+    }
     dt_from_unix_sec(unix_sec, tmp);
     dt_push_4d(h, sb, load64(tmp + 0));
     sb_push_char(h, sb, 45); // '-'

@@ -41,7 +41,7 @@ fn rx_class_end(pat: int, plen: int, pi: int) -> int {
         if (ch == 93) { return i; }
         i += 1;
     }
-    return plen - 1;
+    return plen;
 }
 
 // Match character class [ ... ] at pat[pi .. end] against byte c
@@ -87,10 +87,11 @@ fn rx_match_atom(pat: int, plen: int, pi: int, aend: int, c: int) -> int {
     return (c == ch) ? 1 : 0;
 }
 
-// Recursive matcher: returns end offset in text (>= 0) on match, or -1
-fn rx_match_here(pat: int, plen: int, pi: int, txt: int, tlen: int, ti: int) -> int {
-    g_rx_steps += 1;
-    if (g_rx_steps > RX_MAX_STEPS) { return -1; }
+// Thread-safe recursive matcher with local step counter pointer: returns end offset (>= 0) or -1
+fn _rx_match_here_s(pat: int, plen: int, pi: int, txt: int, tlen: int, ti: int, steps_p: int) -> int {
+    let sc: int = load64(steps_p) + 1;
+    store64(steps_p, sc);
+    if (sc > RX_MAX_STEPS) { return -1; }
     if (pi >= plen) { return ti; }
     let ch: int = load8(pat + pi);
     if (ch == 36 && pi + 1 == plen) { // '$'
@@ -111,10 +112,9 @@ fn rx_match_here(pat: int, plen: int, pi: int, txt: int, tlen: int, ti: int) -> 
         while (max_ti < tlen && rx_match_atom(pat, plen, pi, aend, load8(txt + max_ti))) {
             max_ti += 1;
         }
-        // Greedy backtrack from max_ti down to ti + min_rep
         let cur: int = max_ti;
         while (cur >= ti + min_rep) {
-            let res: int = rx_match_here(pat, plen, aend + 1, txt, tlen, cur);
+            let res: int = _rx_match_here_s(pat, plen, aend + 1, txt, tlen, cur, steps_p);
             if (res >= 0) { return res; }
             cur -= 1;
         }
@@ -123,16 +123,22 @@ fn rx_match_here(pat: int, plen: int, pi: int, txt: int, tlen: int, ti: int) -> 
 
     if (quant == 63) {
         if (ti < tlen && rx_match_atom(pat, plen, pi, aend, load8(txt + ti))) {
-            let r1: int = rx_match_here(pat, plen, aend + 1, txt, tlen, ti + 1);
+            let r1: int = _rx_match_here_s(pat, plen, aend + 1, txt, tlen, ti + 1, steps_p);
             if (r1 >= 0) { return r1; }
         }
-        return rx_match_here(pat, plen, aend + 1, txt, tlen, ti);
+        return _rx_match_here_s(pat, plen, aend + 1, txt, tlen, ti, steps_p);
     }
 
     if (ti < tlen && rx_match_atom(pat, plen, pi, aend, load8(txt + ti))) {
-        return rx_match_here(pat, plen, aend, txt, tlen, ti + 1);
+        return _rx_match_here_s(pat, plen, aend, txt, tlen, ti + 1, steps_p);
     }
     return -1;
+}
+
+fn rx_match_here(pat: int, plen: int, pi: int, txt: int, tlen: int, ti: int) -> int {
+    let steps_b: u8[8];
+    store64(steps_b, 0);
+    return _rx_match_here_s(pat, plen, pi, txt, tlen, ti, steps_b);
 }
 
 // Find first match of pat inside txt starting at start_off.
@@ -141,11 +147,12 @@ fn regex_find_from(pat: int, txt: int, start_off: int, out_start: int, out_end: 
     let plen: int = str_len(pat);
     let tlen: int = str_len(txt);
     if (start_off < 0 || start_off > tlen) { return 0; }
-    g_rx_steps = 0;
+    let steps_b: u8[8];
+    store64(steps_b, 0);
 
     if (plen > 0 && load8(pat) == 94) { // '^' anchored
         if (start_off != 0) { return 0; }
-        let e: int = rx_match_here(pat, plen, 1, txt, tlen, 0);
+        let e: int = _rx_match_here_s(pat, plen, 1, txt, tlen, 0, steps_b);
         if (e >= 0) {
             if (out_start != 0) { store64(out_start, 0); }
             if (out_end != 0)   { store64(out_end, e); }
@@ -155,13 +162,13 @@ fn regex_find_from(pat: int, txt: int, start_off: int, out_start: int, out_end: 
     }
 
     for (let pos: int = start_off; pos <= tlen; pos += 1) {
-        let e2: int = rx_match_here(pat, plen, 0, txt, tlen, pos);
+        let e2: int = _rx_match_here_s(pat, plen, 0, txt, tlen, pos, steps_b);
         if (e2 >= 0) {
             if (out_start != 0) { store64(out_start, pos); }
             if (out_end != 0)   { store64(out_end, e2); }
             return 1;
         }
-        if (g_rx_steps > RX_MAX_STEPS) { return 0; }
+        if (load64(steps_b) > RX_MAX_STEPS) { return 0; }
     }
     return 0;
 }

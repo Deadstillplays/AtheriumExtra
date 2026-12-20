@@ -23,6 +23,14 @@ fn ecs_new(h: int, max_entities: int) -> int {
     let mk: int = heap_alloc(h, cap * 8);
     let csz: int = heap_alloc(h, ECS_MAX_COMP * 8);
     let cbf: int = heap_alloc(h, ECS_MAX_COMP * 8);
+    if (al == 0 || mk == 0 || csz == 0 || cbf == 0) {
+        if (al != 0) { heap_free(h, al); }
+        if (mk != 0) { heap_free(h, mk); }
+        if (csz != 0) { heap_free(h, csz); }
+        if (cbf != 0) { heap_free(h, cbf); }
+        heap_free(h, w);
+        return 0;
+    }
     for (let i: int = 0; i < cap; i += 1) {
         store8(al + i, 0);
         store64(mk + i * 8, 0);

@@ -79,6 +79,15 @@ fn url_parse(h: int, src: int, slen: int) -> int {
     let s_pth: int = sb_new(h, 64);
     let s_qry: int = sb_new(h, 64);
     let s_frg: int = sb_new(h, 32);
+    if (s_sch == 0 || s_hst == 0 || s_pth == 0 || s_qry == 0 || s_frg == 0) {
+        if (s_sch != 0) { sb_free(h, s_sch); }
+        if (s_hst != 0) { sb_free(h, s_hst); }
+        if (s_pth != 0) { sb_free(h, s_pth); }
+        if (s_qry != 0) { sb_free(h, s_qry); }
+        if (s_frg != 0) { sb_free(h, s_frg); }
+        heap_free(h, u);
+        return 0;
+    }
     store64(u, s_sch);
     store64(u + 8, s_hst);
     store64(u + 16, -1);
@@ -121,10 +130,18 @@ fn url_parse(h: int, src: int, slen: int) -> int {
         // Authority up to '/' or end
         let slash: int = pos;
         while (slash < end && load8(src + slash) != 47) { slash += 1; }
-        // Optional :port inside authority
+        // Optional :port inside authority (bracket-aware for IPv6 [::1]:8080)
         let colon: int = -1;
-        for (let i: int = pos; i < slash; i += 1) {
-            if (load8(src + i) == 58) { colon = i; }
+        if (pos < slash && load8(src + pos) == 91) {
+            let rb: int = pos + 1;
+            while (rb < slash && load8(src + rb) != 93) { rb += 1; }
+            if (rb + 1 < slash && load8(src + rb) == 93 && load8(src + rb + 1) == 58) {
+                colon = rb + 1;
+            }
+        } else {
+            for (let i: int = pos; i < slash; i += 1) {
+                if (load8(src + i) == 58) { colon = i; }
+            }
         }
         if (colon >= 0) {
             sb_append_raw(h, s_hst, src + pos, colon - pos);

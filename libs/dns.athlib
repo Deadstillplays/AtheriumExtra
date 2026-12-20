@@ -1,0 +1,211 @@
+// dns.athlib — Pure-Atherium RFC 1035 DNS Packet Codec with Pointer-Loop Protection
+// Safe against truncated packets, label overflows, and compression pointer loops/forward cycles.
+
+const DNS_TYPE_A     = 1;
+const DNS_TYPE_NS    = 2;
+const DNS_TYPE_CNAME = 5;
+const DNS_TYPE_PTR   = 12;
+const DNS_TYPE_MX    = 15;
+const DNS_TYPE_TXT   = 16;
+const DNS_TYPE_AAAA  = 28;
+const DNS_TYPE_SRV   = 33;
+
+const DNS_CLASS_IN   = 1;
+
+const DNS_FLAG_RD    = 0x0100;
+const DNS_FLAG_QR    = 0x8000;
+const DNS_FLAG_AA    = 0x0400;
+const DNS_FLAG_RA    = 0x0080;
+
+const DNS_MAX_NAME   = 255;
+const DNS_MAX_HOPS   = 16;
+
+struct DnsHeader {
+    id: int,
+    flags: int,
+    qdcount: int,
+    ancount: int,
+    nscount: int,
+    arcount: int
+}
+
+struct DnsAnswer {
+    rtype: int,
+    rclass: int,
+    ttl: int,
+    rdlen: int,
+    rdata_off: int,
+    next_off: int
+}
+
+fn _dns_rd16(p: int) -> int {
+    return ((load8(p) & 255) << 8) | (load8(p + 1) & 255);
+}
+
+fn _dns_wr16(p: int, v: int) {
+    store8(p, (v >>> 8) & 255);
+    store8(p + 1, v & 255);
+}
+
+fn _dns_rd32(p: int) -> int {
+    return ((load8(p) & 255) << 24) | ((load8(p + 1) & 255) << 16) |
+           ((load8(p + 2) & 255) << 8) | (load8(p + 3) & 255);
+}
+
+fn _dns_wr32(p: int, v: int) {
+    store8(p + 0, (v >>> 24) & 255);
+    store8(p + 1, (v >>> 16) & 255);
+    store8(p + 2, (v >>> 8) & 255);
+    store8(p + 3, v & 255);
+}
+
+fn dns_parse_header(pkt: int, pkt_len: int, hdr: *DnsHeader) -> int {
+    if pkt == 0 || hdr == 0 || pkt_len < 12 { return -1; }
+    hdr.id = _dns_rd16(pkt + 0);
+    hdr.flags = _dns_rd16(pkt + 2);
+    hdr.qdcount = _dns_rd16(pkt + 4);
+    hdr.ancount = _dns_rd16(pkt + 6);
+    hdr.nscount = _dns_rd16(pkt + 8);
+    hdr.arcount = _dns_rd16(pkt + 10);
+    return 0;
+}
+
+// Decode a DNS domain name starting at `off` inside `pkt[0..pkt_len)`.
+// Writes NUL-terminated dotted domain string into `out_str[0..out_cap)`.
+// Returns the packet offset immediately AFTER the encoded name in the wire stream, or -1 on error/loop.
+fn dns_read_name(pkt: int, pkt_len: int, off: int, out_str: int, out_cap: int) -> int {
+    if pkt == 0 || off < 0 || off >= pkt_len || out_cap < 1 { return -1; }
+    let cur: int = off;
+    let lowest_ptr: int = cur; // Enforce strictly backward compression pointers -> impossible to loop!
+    let ret_off: int = -1;
+    let out_pos: int = 0;
+    let hops: int = 0;
+    let total_wire: int = 0;
+
+    while cur < pkt_len && total_wire <= pkt_len {
+        let len_b: int = load8(pkt + cur) & 255;
+        if len_b == 0 {
+            if ret_off < 0 { ret_off = cur + 1; }
+            if out_str != 0 {
+                let term: int = (out_pos > 0 && out_pos - 1 < out_cap) ? (out_pos - 1) : out_pos;
+                if term >= out_cap { return -1; }
+                store8(out_str + term, 0);
+            }
+            return ret_off;
+        }
+        let tag: int = len_b & 0xC0;
+        if tag == 0xC0 {
+            if cur + 2 > pkt_len { return -1; }
+            let ptr: int = ((len_b & 0x3F) << 8) | (load8(pkt + cur + 1) & 255);
+            if ptr >= lowest_ptr || ptr < 12 || ptr >= pkt_len { return -1; }
+            hops += 1;
+            if hops > DNS_MAX_HOPS { return -1; }
+            if ret_off < 0 { ret_off = cur + 2; }
+            lowest_ptr = ptr;
+            cur = ptr;
+            continue;
+        }
+        if tag != 0 { return -1; } // Reserved label type 0x40 / 0x80 rejected
+        let llen: int = len_b;
+        if llen > 63 || cur + 1 + llen > pkt_len { return -1; }
+        if out_pos + llen + 1 > DNS_MAX_NAME + 1 { return -1; }
+        if out_str != 0 {
+            if out_pos + llen + 1 >= out_cap { return -1; }
+            mem_copy(out_str + out_pos, pkt + cur + 1, llen);
+            store8(out_str + out_pos + llen, 46); // '.'
+        }
+        out_pos += llen + 1;
+        cur += 1 + llen;
+        total_wire += 1 + llen;
+    }
+    return -1;
+}
+
+// Encode a dotted name like "example.com" into DNS wire labels.
+// Returns total encoded byte count (>=1) or -1 on invalid name / overflow.
+fn dns_write_name(name_ptr: int, out_buf: int, out_cap: int) -> int {
+    if name_ptr == 0 || out_buf == 0 || out_cap < 1 { return -1; }
+    let nlen: int = str_len(name_ptr);
+    if nlen == 0 || (nlen == 1 && load8(name_ptr) == 46) {
+        store8(out_buf, 0);
+        return 1;
+    }
+    if nlen > 253 { return -1; }
+    let i: int = 0;
+    let w: int = 0;
+    while i < nlen {
+        let lbl_start: int = i;
+        while i < nlen && load8(name_ptr + i) != 46 { i += 1; }
+        let llen: int = i - lbl_start;
+        if llen == 0 || llen > 63 { return -1; }
+        if w + 1 + llen + 1 > out_cap { return -1; }
+        store8(out_buf + w, llen);
+        mem_copy(out_buf + w + 1, name_ptr + lbl_start, llen);
+        w += 1 + llen;
+        if i < nlen && load8(name_ptr + i) == 46 { i += 1; }
+    }
+    if w >= out_cap { return -1; }
+    store8(out_buf + w, 0);
+    return w + 1;
+}
+
+fn dns_encode_query(id: int, domain: int, qtype: int, out_pkt: int, out_cap: int) -> int {
+    if domain == 0 || out_pkt == 0 || out_cap < 18 { return -1; }
+    _dns_wr16(out_pkt + 0, id);
+    _dns_wr16(out_pkt + 2, DNS_FLAG_RD);
+    _dns_wr16(out_pkt + 4, 1); // QDCOUNT=1
+    _dns_wr16(out_pkt + 6, 0);
+    _dns_wr16(out_pkt + 8, 0);
+    _dns_wr16(out_pkt + 10, 0);
+    let qn: int = dns_write_name(domain, out_pkt + 12, out_cap - 16);
+    if qn < 0 { return -1; }
+    let off: int = 12 + qn;
+    if off + 4 > out_cap { return -1; }
+    _dns_wr16(out_pkt + off + 0, qtype);
+    _dns_wr16(out_pkt + off + 2, DNS_CLASS_IN);
+    return off + 4;
+}
+
+// Parse DNS question starting at `off` (typically 12).
+// Writes qtype -> out_qtype_ptr, qclass -> out_qclass_ptr; returns offset after question, or -1.
+fn dns_parse_question(pkt: int, pkt_len: int, off: int,
+                      out_name: int, out_cap: int,
+                      out_qtype_ptr: int, out_qclass_ptr: int) -> int {
+    let nxt: int = dns_read_name(pkt, pkt_len, off, out_name, out_cap);
+    if nxt < 0 || nxt + 4 > pkt_len { return -1; }
+    if out_qtype_ptr != 0 { store64(out_qtype_ptr, _dns_rd16(pkt + nxt)); }
+    if out_qclass_ptr != 0 { store64(out_qclass_ptr, _dns_rd16(pkt + nxt + 2)); }
+    return nxt + 4;
+}
+
+fn dns_parse_answer(pkt: int, pkt_len: int, off: int,
+                    out_name: int, out_cap: int, ans: *DnsAnswer) -> int {
+    if ans == 0 { return -1; }
+    let nxt: int = dns_read_name(pkt, pkt_len, off, out_name, out_cap);
+    if nxt < 0 || nxt + 10 > pkt_len { return -1; }
+    ans.rtype = _dns_rd16(pkt + nxt + 0);
+    ans.rclass = _dns_rd16(pkt + nxt + 2);
+    ans.ttl = _dns_rd32(pkt + nxt + 4);
+    ans.rdlen = _dns_rd16(pkt + nxt + 8);
+    ans.rdata_off = nxt + 10;
+    if ans.rdlen < 0 || ans.rdata_off + ans.rdlen > pkt_len { return -1; }
+    ans.next_off = ans.rdata_off + ans.rdlen;
+    return ans.next_off;
+}
+
+// Build an authoritative DNS A-record response matching query ID & question name.
+fn dns_build_a_response(id: int, domain: int, ipv4_be32: int, ttl: int,
+                        out_pkt: int, out_cap: int) -> int {
+    let qlen: int = dns_encode_query(id, domain, DNS_TYPE_A, out_pkt, out_cap);
+    if qlen < 0 || qlen + 16 > out_cap { return -1; }
+    _dns_wr16(out_pkt + 2, DNS_FLAG_QR | DNS_FLAG_AA | DNS_FLAG_RD | DNS_FLAG_RA);
+    _dns_wr16(out_pkt + 6, 1); // ANCOUNT=1
+    // Name pointer 0xC00C pointing to question at offset 12
+    _dns_wr16(out_pkt + qlen + 0, 0xC00C);
+    _dns_wr16(out_pkt + qlen + 2, DNS_TYPE_A);
+    _dns_wr16(out_pkt + qlen + 4, DNS_CLASS_IN);
+    _dns_wr32(out_pkt + qlen + 6, ttl);
+    _dns_wr16(out_pkt + qlen + 10, 4);
+    _dns_wr32(out_pkt + qlen + 12, ipv4_be32);
+    return qlen + 16;
+}

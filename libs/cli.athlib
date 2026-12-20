@@ -43,8 +43,13 @@ fn _cli_add_opt(h: int, cli: int, kp: int, kl: int, vp: int, vl: int, has_v: int
     if (n >= cap) { return; }
     let ksb: int = sb_new(h, kl + 8);
     let vsb: int = sb_new(h, vl + 8);
-    if (kl > 0) { sb_append_raw(h, ksb, kp, kl); }
-    if (vl > 0) { sb_append_raw(h, vsb, vp, vl); }
+    if (ksb == 0 || vsb == 0) {
+        if (ksb != 0) { sb_free(h, ksb); }
+        if (vsb != 0) { sb_free(h, vsb); }
+        return;
+    }
+    if (kl > 0 && sb_append_raw(h, ksb, kp, kl) == 0) { sb_free(h, ksb); sb_free(h, vsb); return; }
+    if (vl > 0 && sb_append_raw(h, vsb, vp, vl) == 0) { sb_free(h, ksb); sb_free(h, vsb); return; }
     store64(ka + n * 8, ksb);
     store64(va + n * 8, vsb);
     store64(ha + n * 8, has_v);
@@ -57,7 +62,8 @@ fn _cli_add_pos(h: int, cli: int, p: int, l: int) {
     if (n >= cap) { return; }
     let pa: int = load64(cli + 56);
     let psb: int = sb_new(h, l + 8);
-    if (l > 0) { sb_append_raw(h, psb, p, l); }
+    if (psb == 0) { return; }
+    if (l > 0 && sb_append_raw(h, psb, p, l) == 0) { sb_free(h, psb); return; }
     store64(pa + n * 8, psb);
     store64(cli + 40, n + 1);
 }
@@ -67,23 +73,37 @@ fn cli_parse_str(h: int, cmd: int, cmd_len: int) -> int {
     let cap: int = 64;
     let cli: int = heap_alloc(h, 64);
     if (cli == 0) { return 0; }
+    let ka: int = heap_alloc(h, cap * 8);
+    let va: int = heap_alloc(h, cap * 8);
+    let ha: int = heap_alloc(h, cap * 8);
+    let pa: int = heap_alloc(h, cap * 8);
+    let toks: int = heap_alloc(h, 128 * 8);
+    if (ka == 0 || va == 0 || ha == 0 || pa == 0 || toks == 0) {
+        if (ka != 0) { heap_free(h, ka); }
+        if (va != 0) { heap_free(h, va); }
+        if (ha != 0) { heap_free(h, ha); }
+        if (pa != 0) { heap_free(h, pa); }
+        if (toks != 0) { heap_free(h, toks); }
+        heap_free(h, cli);
+        return 0;
+    }
     store64(cli, 0);
     store64(cli + 8, cap);
-    store64(cli + 16, heap_alloc(h, cap * 8));
-    store64(cli + 24, heap_alloc(h, cap * 8));
-    store64(cli + 32, heap_alloc(h, cap * 8));
+    store64(cli + 16, ka);
+    store64(cli + 24, va);
+    store64(cli + 32, ha);
     store64(cli + 40, 0);
     store64(cli + 48, cap);
-    store64(cli + 56, heap_alloc(h, cap * 8));
+    store64(cli + 56, pa);
 
     // Tokenize into temporary StrBuf array
-    let toks: int = heap_alloc(h, 128 * 8);
     let ntoks: int = 0;
     let i: int = 0;
     while (i < cmd_len && ntoks < 128) {
         while (i < cmd_len && (load8(cmd + i) == 32 || load8(cmd + i) == 9)) { i += 1; }
         if (i >= cmd_len) { break; }
         let tsb: int = sb_new(h, 32);
+        if (tsb == 0) { break; }
         let q: int = 0;
         while (i < cmd_len) {
             let c: int = load8(cmd + i);

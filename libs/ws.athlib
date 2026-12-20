@@ -1,0 +1,268 @@
+// ws.athlib — Pure-Atherium RFC 6455 WebSocket Handshake & Frame Codec
+// Includes FIPS 180-1 SHA-1 + Base64 for Sec-WebSocket-Accept and full bounds-checked framing.
+
+const WS_OP_CONT   = 0x0;
+const WS_OP_TEXT   = 0x1;
+const WS_OP_BIN    = 0x2;
+const WS_OP_CLOSE  = 0x8;
+const WS_OP_PING   = 0x9;
+const WS_OP_PONG   = 0xA;
+
+const WS_FIN       = 0x80;
+
+struct WsFrameHdr {
+    fin: int,
+    opcode: int,
+    masked: int,
+    mask_key: int,
+    payload_len: int,
+    hdr_len: int
+}
+
+// -------------------- SHA-1 (RFC 3174 / RFC 6455 Sec-WebSocket-Accept) ----
+
+fn _ws_sha1_compress(st: int, blk: int) {
+    let w: u8[320];
+    let wp: int = w;
+    for (let t: int = 0; t < 16; t += 1) {
+        let v: int = ((load8(blk + t * 4) & 255) << 24) |
+                     ((load8(blk + t * 4 + 1) & 255) << 16) |
+                     ((load8(blk + t * 4 + 2) & 255) << 8) |
+                     (load8(blk + t * 4 + 3) & 255);
+        store32(wp + t * 4, v);
+    }
+    for (let t: int = 16; t < 80; t += 1) {
+        let x: int = load32(wp + (t - 3) * 4) ^ load32(wp + (t - 8) * 4) ^
+                     load32(wp + (t - 14) * 4) ^ load32(wp + (t - 16) * 4);
+        store32(wp + t * 4, rotl32(x, 1));
+    }
+    let a: int = load32(st + 0);
+    let b: int = load32(st + 4);
+    let c: int = load32(st + 8);
+    let d: int = load32(st + 12);
+    let e: int = load32(st + 16);
+
+    for (let t: int = 0; t < 80; t += 1) {
+        let f: int = 0;
+        let k: int = 0;
+        if t < 20 {
+            f = (b & c) | ((~b) & d);
+            k = 0x5A827999;
+        } else if t < 40 {
+            f = b ^ c ^ d;
+            k = 0x6ED9EBA1;
+        } else if t < 60 {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8F1BBCDC;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xCA62C1D6;
+        }
+        let temp: int = zext32(rotl32(a, 5) + f + e + k + load32(wp + t * 4));
+        e = d;
+        d = c;
+        c = rotl32(b, 30);
+        b = a;
+        a = temp;
+    }
+    store32(st + 0,  zext32(load32(st + 0) + a));
+    store32(st + 4,  zext32(load32(st + 4) + b));
+    store32(st + 8,  zext32(load32(st + 8) + c));
+    store32(st + 12, zext32(load32(st + 12) + d));
+    store32(st + 16, zext32(load32(st + 16) + e));
+}
+
+fn ws_sha1(ptr: int, len: int, out20: int) -> int {
+    if out20 == 0 || len < 0 || (len > 0 && ptr == 0) { return -1; }
+    let st: u8[20];
+    let sp: int = st;
+    store32(sp + 0,  0x67452301);
+    store32(sp + 4,  0xEFCDAB89);
+    store32(sp + 8,  0x98BADCFE);
+    store32(sp + 12, 0x10325476);
+    store32(sp + 16, 0xC3D2E1F0);
+
+    let off: int = 0;
+    while off + 64 <= len {
+        _ws_sha1_compress(sp, ptr + off);
+        off += 64;
+    }
+    let rem: int = len - off;
+    let tail: u8[128];
+    let tp: int = tail;
+    mem_fill(tp, 128, 0);
+    if rem > 0 { mem_copy(tp, ptr + off, rem); }
+    store8(tp + rem, 0x80);
+    let blk_sz: int = (rem + 1 + 8 <= 64) ? 64 : 128;
+    let total_bits: int = len * 8;
+    store8(tp + blk_sz - 8, (total_bits >>> 56) & 255);
+    store8(tp + blk_sz - 7, (total_bits >>> 48) & 255);
+    store8(tp + blk_sz - 6, (total_bits >>> 40) & 255);
+    store8(tp + blk_sz - 5, (total_bits >>> 32) & 255);
+    store8(tp + blk_sz - 4, (total_bits >>> 24) & 255);
+    store8(tp + blk_sz - 3, (total_bits >>> 16) & 255);
+    store8(tp + blk_sz - 2, (total_bits >>> 8) & 255);
+    store8(tp + blk_sz - 1, total_bits & 255);
+    _ws_sha1_compress(sp, tp);
+    if blk_sz == 128 { _ws_sha1_compress(sp, tp + 64); }
+
+    for (let i: int = 0; i < 5; i += 1) {
+        let h: int = load32(sp + i * 4);
+        store8(out20 + i * 4 + 0, (h >>> 24) & 255);
+        store8(out20 + i * 4 + 1, (h >>> 16) & 255);
+        store8(out20 + i * 4 + 2, (h >>> 8) & 255);
+        store8(out20 + i * 4 + 3, h & 255);
+    }
+    return 0;
+}
+
+fn _ws_b64_ch(v: int) -> int {
+    let x: int = v & 63;
+    if x < 26 { return 65 + x; }
+    if x < 52 { return 71 + x; }
+    if x < 62 { return x - 4; }
+    if x == 62 { return 43; }
+    return 47;
+}
+
+fn _ws_b64_enc(src: int, slen: int, dst: int, dcap: int) -> int {
+    let o: int = 0;
+    let i: int = 0;
+    while i < slen {
+        if o + 4 >= dcap { return -1; }
+        let b0: int = load8(src + i) & 255;
+        let b1: int = (i + 1 < slen) ? (load8(src + i + 1) & 255) : 0;
+        let b2: int = (i + 2 < slen) ? (load8(src + i + 2) & 255) : 0;
+        let tri: int = (b0 << 16) | (b1 << 8) | b2;
+        store8(dst + o + 0, _ws_b64_ch(tri >>> 18));
+        store8(dst + o + 1, _ws_b64_ch(tri >>> 12));
+        store8(dst + o + 2, (i + 1 < slen) ? _ws_b64_ch(tri >>> 6) : 61);
+        store8(dst + o + 3, (i + 2 < slen) ? _ws_b64_ch(tri) : 61);
+        o += 4;
+        i += 3;
+    }
+    store8(dst + o, 0);
+    return o;
+}
+
+// Compute RFC 6455 Sec-WebSocket-Accept from Sec-WebSocket-Key (`key_ptr[0..key_len)`).
+// Writes 28-char Base64 + NUL into `out_buf` (must be >= 29 bytes). Returns 28 or -1.
+fn ws_compute_accept_key(key_ptr: int, key_len: int, out_buf: int, out_cap: int) -> int {
+    if key_ptr == 0 || out_buf == 0 || key_len <= 0 || key_len > 128 || out_cap < 29 { return -1; }
+    let guid: int = str_addr("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let cat: u8[192];
+    let cp: int = cat;
+    mem_copy(cp, key_ptr, key_len);
+    mem_copy(cp + key_len, guid, 36);
+    let dig: u8[20];
+    let dp: int = dig;
+    ws_sha1(cp, key_len + 36, dp);
+    return _ws_b64_enc(dp, 20, out_buf, out_cap);
+}
+
+// Encode a WebSocket frame (masked if `masked != 0` using `mask_key` 32-bit value).
+// Returns total frame bytes written, or -1 on error / buffer too small.
+fn ws_encode_frame(fin: int, opcode: int, masked: int, mask_key: int,
+                   payload: int, plen: int, out_buf: int, out_cap: int) -> int {
+    if out_buf == 0 || plen < 0 || (plen > 0 && payload == 0) { return -1; }
+    let hlen: int = 2;
+    if plen >= 126 && plen <= 65535 { hlen += 2; }
+    else if plen > 65535 { hlen += 8; }
+    if masked != 0 { hlen += 4; }
+    if hlen > out_cap || plen > out_cap - hlen { return -1; }
+
+    let b0: int = ((fin != 0 ? 1 : 0) << 7) | (opcode & 0x0F);
+    store8(out_buf + 0, b0);
+    let mbit: int = masked != 0 ? 0x80 : 0;
+    let off: int = 2;
+    if plen < 126 {
+        store8(out_buf + 1, mbit | plen);
+    } else if plen <= 65535 {
+        store8(out_buf + 1, mbit | 126);
+        store8(out_buf + 2, (plen >>> 8) & 255);
+        store8(out_buf + 3, plen & 255);
+        off = 4;
+    } else {
+        store8(out_buf + 1, mbit | 127);
+        for (let k: int = 0; k < 8; k += 1) {
+            store8(out_buf + 2 + k, (plen >>> ((7 - k) * 8)) & 255);
+        }
+        off = 10;
+    }
+    if masked != 0 {
+        let mk: u8[4];
+        let mp: int = mk;
+        store8(mp + 0, (mask_key >>> 24) & 255);
+        store8(mp + 1, (mask_key >>> 16) & 255);
+        store8(mp + 2, (mask_key >>> 8) & 255);
+        store8(mp + 3, mask_key & 255);
+        mem_copy(out_buf + off, mp, 4);
+        off += 4;
+        for (let i: int = 0; i < plen; i += 1) {
+            store8(out_buf + off + i, (load8(payload + i) ^ load8(mp + (i & 3))) & 255);
+        }
+    } else if plen > 0 {
+        mem_copy(out_buf + off, payload, plen);
+    }
+    return off + plen;
+}
+
+// Parse header & unmask payload of a WebSocket frame in `frame[0..frame_len)`.
+// Returns payload length (>=0), or -1 if incomplete/invalid/exceeds `out_cap`.
+fn ws_decode_frame(frame: int, frame_len: int, hdr: *WsFrameHdr,
+                   out_payload: int, out_cap: int) -> int {
+    if frame == 0 || frame_len < 2 || hdr == 0 { return -1; }
+    let b0: int = load8(frame + 0) & 255;
+    let b1: int = load8(frame + 1) & 255;
+    let fin: int = (b0 >>> 7) & 1;
+    let opcode: int = b0 & 0x0F;
+    let masked: int = (b1 >>> 7) & 1;
+    let len7: int = b1 & 0x7F;
+    let off: int = 2;
+    let plen: int = len7;
+
+    if len7 == 126 {
+        if frame_len < 4 { return -1; }
+        plen = ((load8(frame + 2) & 255) << 8) | (load8(frame + 3) & 255);
+        off = 4;
+    } else if len7 == 127 {
+        if frame_len < 10 { return -1; }
+        if (load8(frame + 2) & 0x80) != 0 { return -1; } // RFC 6455 MSB must be 0
+        plen = 0;
+        for (let k: int = 0; k < 8; k += 1) {
+            plen = (plen << 8) | (load8(frame + 2 + k) & 255);
+        }
+        off = 10;
+    }
+    let mask_val: int = 0;
+    let mk: u8[4];
+    let mp: int = mk;
+    if masked != 0 {
+        if off + 4 > frame_len { return -1; }
+        for (let i: int = 0; i < 4; i += 1) {
+            let mb: int = load8(frame + off + i) & 255;
+            store8(mp + i, mb);
+            mask_val = (mask_val << 8) | mb;
+        }
+        off += 4;
+    }
+    if plen < 0 || plen > frame_len - off { return -1; }
+    if out_payload != 0 && plen > out_cap { return -1; }
+    hdr.fin = fin;
+    hdr.opcode = opcode;
+    hdr.masked = masked;
+    hdr.mask_key = mask_val;
+    hdr.payload_len = plen;
+    hdr.hdr_len = off;
+    if out_payload != 0 {
+        if masked != 0 {
+            for (let i: int = 0; i < plen; i += 1) {
+                store8(out_payload + i, (load8(frame + off + i) ^ load8(mp + (i & 3))) & 255);
+            }
+        } else if plen > 0 {
+            mem_copy(out_payload, frame + off, plen);
+        }
+        if plen < out_cap { store8(out_payload + plen, 0); }
+    }
+    return plen;
+}

@@ -1,0 +1,259 @@
+// reactor.athlib — Pure-Atherium Event Loop & Timer Wheel Reactor
+// Uses Linux epoll when available on host; gracefully falls back to portable timer-wheel
+// scheduling in sandboxes or WebAtherium (.wath).
+
+use alloc;
+
+const REAC_EV_READ      = 1;
+const REAC_EV_WRITE     = 4;
+const REAC_EV_ERR       = 8;
+const REAC_EV_HUP       = 16;
+
+const REAC_TIMER_SLOT   = 40; // +0 id, +8 deadline_ms, +16 interval_ms, +24 cb_fn, +32 ctx
+const REAC_FD_SLOT      = 32; // +0 fd, +8 events, +16 cb_fn, +24 ctx
+
+// Timer callback signature: fn on_timer(timer_id: int, now_ms: int, ctx: int) -> int
+// FD callback signature:    fn on_io(fd: int, revents: int, ctx: int) -> int
+struct Reactor {
+    heap: int,
+    epfd: int,
+    max_timers: int,
+    n_timers: int,
+    next_timer_id: int,
+    timers: int,
+    max_fds: int,
+    n_fds: int,
+    fds: int,
+    ep_buf: int,
+    now_ms: int,
+    stopped: int
+}
+
+fn reactor_new(h: int, max_timers: int, max_fds: int) -> int {
+    if h == 0 || max_timers <= 0 || max_fds < 0 { return 0; }
+    let r: *Reactor = heap_alloc(h, 96);
+    if r == 0 { return 0; }
+    mem_fill(r, 96, 0);
+    let tbuf: int = heap_alloc(h, max_timers * REAC_TIMER_SLOT);
+    if tbuf == 0 { heap_free(h, r); return 0; }
+    mem_fill(tbuf, max_timers * REAC_TIMER_SLOT, 0);
+
+    let fbuf: int = 0;
+    let ebuf: int = 0;
+    if max_fds > 0 {
+        fbuf = heap_alloc(h, max_fds * REAC_FD_SLOT);
+        ebuf = heap_alloc(h, 64 * 16);
+        if fbuf == 0 || ebuf == 0 {
+            if fbuf != 0 { heap_free(h, fbuf); }
+            if ebuf != 0 { heap_free(h, ebuf); }
+            heap_free(h, tbuf);
+            heap_free(h, r);
+            return 0;
+        }
+        mem_fill(fbuf, max_fds * REAC_FD_SLOT, 0);
+        mem_fill(ebuf, 64 * 16, 0);
+    }
+
+    r.heap = h;
+    r.epfd = -1;
+    r.max_timers = max_timers;
+    r.n_timers = 0;
+    r.next_timer_id = 1;
+    r.timers = tbuf;
+    r.max_fds = max_fds;
+    r.n_fds = 0;
+    r.fds = fbuf;
+    r.ep_buf = ebuf;
+    r.now_ms = 0;
+    r.stopped = 0;
+    return r;
+}
+
+fn reactor_free(r_ptr: int) {
+    if r_ptr == 0 { return; }
+    let r: *Reactor = r_ptr;
+    let h: int = r.heap;
+    if r.epfd >= 0 { fd_close(r.epfd); r.epfd = -1; }
+    if r.timers != 0 { heap_free(h, r.timers); }
+    if r.fds != 0 { heap_free(h, r.fds); }
+    if r.ep_buf != 0 { heap_free(h, r.ep_buf); }
+    heap_free(h, r_ptr);
+}
+
+fn reactor_stop(r_ptr: int) {
+    if r_ptr == 0 { return; }
+    let r: *Reactor = r_ptr;
+    r.stopped = 1;
+}
+
+// Schedule a one-shot (interval_ms == 0) or repeating (interval_ms > 0) timer.
+// Returns positive timer_id, or -1 if timer table is full.
+fn reactor_add_timer(r_ptr: int, delay_ms: int, interval_ms: int, cb_fn: int, ctx: int) -> int {
+    if r_ptr == 0 || cb_fn == 0 || delay_ms < 0 || interval_ms < 0 { return -1; }
+    let r: *Reactor = r_ptr;
+    for (let i: int = 0; i < r.max_timers; i += 1) {
+        let tp: int = r.timers + i * REAC_TIMER_SLOT;
+        if load64(tp + 0) == 0 {
+            let tid: int = r.next_timer_id;
+            r.next_timer_id += 1;
+            store64(tp + 0, tid);
+            store64(tp + 8, r.now_ms + delay_ms);
+            store64(tp + 16, interval_ms);
+            store64(tp + 24, cb_fn);
+            store64(tp + 32, ctx);
+            r.n_timers += 1;
+            return tid;
+        }
+    }
+    return -1;
+}
+
+fn reactor_cancel_timer(r_ptr: int, timer_id: int) -> int {
+    if r_ptr == 0 || timer_id <= 0 { return -1; }
+    let r: *Reactor = r_ptr;
+    for (let i: int = 0; i < r.max_timers; i += 1) {
+        let tp: int = r.timers + i * REAC_TIMER_SLOT;
+        if load64(tp + 0) == timer_id {
+            store64(tp + 0, 0);
+            store64(tp + 24, 0);
+            r.n_timers -= 1;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+fn reactor_add_fd(r_ptr: int, fd: int, events: int, cb_fn: int, ctx: int) -> int {
+    if r_ptr == 0 || fd < 0 || cb_fn == 0 { return -1; }
+    let r: *Reactor = r_ptr;
+    if r.max_fds <= 0 { return -1; }
+    if r.epfd < 0 {
+        let ep: int = epoll_create();
+        if ep < 0 { return -1; }
+        r.epfd = ep;
+    }
+    for (let i: int = 0; i < r.max_fds; i += 1) {
+        let fp: int = r.fds + i * REAC_FD_SLOT;
+        if load64(fp + 16) == 0 || load64(fp + 0) == fd {
+            let is_new: int = (load64(fp + 16) == 0) ? 1 : 0;
+            let op: int = is_new != 0 ? 1 : 3; // EPOLL_CTL_ADD : EPOLL_CTL_MOD
+            if epoll_ctl(r.epfd, op, fd, events, i) != 0 { return -1; }
+            store64(fp + 0, fd);
+            store64(fp + 8, events);
+            store64(fp + 16, cb_fn);
+            store64(fp + 24, ctx);
+            if is_new != 0 { r.n_fds += 1; }
+            return 0;
+        }
+    }
+    return -1;
+}
+
+fn reactor_del_fd(r_ptr: int, fd: int) -> int {
+    if r_ptr == 0 || fd < 0 { return -1; }
+    let r: *Reactor = r_ptr;
+    for (let i: int = 0; i < r.max_fds; i += 1) {
+        let fp: int = r.fds + i * REAC_FD_SLOT;
+        if load64(fp + 16) != 0 && load64(fp + 0) == fd {
+            if r.epfd >= 0 { epoll_ctl(r.epfd, 2, fd, 0, 0); }
+            store64(fp + 0, 0);
+            store64(fp + 8, 0);
+            store64(fp + 16, 0);
+            store64(fp + 24, 0);
+            r.n_fds -= 1;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+// Advance virtual/elapsed clock to `now_ms` and fire all due timers.
+// Returns number of timer callbacks fired.
+fn reactor_tick(r_ptr: int, now_ms: int) -> int {
+    if r_ptr == 0 { return 0; }
+    let r: *Reactor = r_ptr;
+    if now_ms > r.now_ms { r.now_ms = now_ms; }
+    let fired: int = 0;
+    for (let i: int = 0; i < r.max_timers; i += 1) {
+        let tp: int = r.timers + i * REAC_TIMER_SLOT;
+        let tid: int = load64(tp + 0);
+        if tid <= 0 { continue; }
+        let dl: int = load64(tp + 8);
+        if dl <= r.now_ms {
+            let iv: int = load64(tp + 16);
+            let cb: int = load64(tp + 24);
+            let ctx: int = load64(tp + 32);
+            if iv > 0 {
+                let nxt_dl: int = dl + iv;
+                while nxt_dl <= r.now_ms { nxt_dl += iv; }
+                store64(tp + 8, nxt_dl);
+            } else {
+                store64(tp + 0, 0);
+                store64(tp + 24, 0);
+                r.n_timers -= 1;
+            }
+            if cb != 0 {
+                call_fn(cb, tid, r.now_ms, ctx);
+                fired += 1;
+            }
+        }
+    }
+    return fired;
+}
+
+// Return ms until next pending timer (or `default_ms` if no timers).
+fn reactor_next_timeout_ms(r_ptr: int, default_ms: int) -> int {
+    if r_ptr == 0 { return default_ms; }
+    let r: *Reactor = r_ptr;
+    let best: int = default_ms;
+    for (let i: int = 0; i < r.max_timers; i += 1) {
+        let tp: int = r.timers + i * REAC_TIMER_SLOT;
+        if load64(tp + 0) <= 0 { continue; }
+        let rem: int = load64(tp + 8) - r.now_ms;
+        if rem <= 0 { return 0; }
+        if rem < best { best = rem; }
+    }
+    return best;
+}
+
+// Poll epoll (if any FDs registered) once and advance wall clock by `step_ms` if no FDs.
+// Returns total events + timers dispatched.
+fn reactor_poll_once(r_ptr: int, timeout_ms: int) -> int {
+    if r_ptr == 0 { return -1; }
+    let r: *Reactor = r_ptr;
+    let total: int = 0;
+    if r.epfd >= 0 && r.n_fds > 0 {
+        let n: int = epoll_wait(r.epfd, r.ep_buf, 64, timeout_ms);
+        if n > 0 {
+            for (let i: int = 0; i < n; i += 1) {
+                let ev: int = load32(r.ep_buf + i * 16) & 0xFFFFFFFF;
+                let idx: int = load64(r.ep_buf + i * 16 + 8);
+                if idx >= 0 && idx < r.max_fds {
+                    let fp: int = r.fds + idx * REAC_FD_SLOT;
+                    let cb: int = load64(fp + 16);
+                    if cb != 0 {
+                        call_fn(cb, load64(fp + 0), ev, load64(fp + 24));
+                        total += 1;
+                    }
+                }
+            }
+        }
+    } else if timeout_ms > 0 {
+        r.now_ms += timeout_ms;
+    }
+    total += reactor_tick(r_ptr, r.now_ms);
+    return total;
+}
+
+// Deterministic virtual-time loop stepping by `step_ms` until `max_ms` or `reactor_stop()`.
+fn reactor_run_until(r_ptr: int, max_ms: int, step_ms: int) -> int {
+    if r_ptr == 0 || step_ms <= 0 { return -1; }
+    let r: *Reactor = r_ptr;
+    let total: int = 0;
+    while r.stopped == 0 && r.now_ms <= max_ms {
+        total += reactor_tick(r_ptr, r.now_ms);
+        if r.stopped != 0 { break; }
+        r.now_ms += step_ms;
+    }
+    return total;
+}

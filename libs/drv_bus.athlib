@@ -1,0 +1,260 @@
+// drv_bus.athlib — Pure-Atherium Embedded & SoC Bus Driver Kit (UART 16550, I2C, SPI, GPIO, PWM)
+// Self-contained pure Atherium library (4-engine & WATH safe, zero C dependencies).
+
+// -------------------- UART 16550 Controller -----------------------------
+
+const UART_RBR_THR  = 0x00;
+const UART_IER      = 0x01;
+const UART_FCR_IIR  = 0x02;
+const UART_LCR      = 0x03;
+const UART_MCR      = 0x04;
+const UART_LSR      = 0x05;
+
+const UART_LSR_DR   = 0x01;
+const UART_LSR_THRE = 0x20;
+
+fn uart16550_init(base: int, stride: int, clk_hz: int, baud: int) -> int {
+    if base == 0 || stride <= 0 || clk_hz <= 0 || baud <= 0 { return -1; }
+    let div = clk_hz / (16 * baud);
+    if div <= 0 { div = 1; }
+    mmio_write8(base + UART_IER * stride, 0x00);
+    mmio_write8(base + UART_LCR * stride, 0x80); // DLAB = 1
+    mmio_write8(base + 0 * stride, div & 0xFF);
+    mmio_write8(base + 1 * stride, (div >>> 8) & 0xFF);
+    mmio_write8(base + UART_LCR * stride, 0x03); // 8N1, DLAB = 0
+    mmio_write8(base + UART_FCR_IIR * stride, 0xC7); // FIFO enable + clear
+    mmio_write8(base + UART_MCR * stride, 0x03); // DTR + RTS
+    mem_fence();
+    return 0;
+}
+
+fn uart16550_tx_ready(base: int, stride: int) -> int {
+    return ((mmio_read8(base + UART_LSR * stride) & UART_LSR_THRE) != 0) ? 1 : 0;
+}
+
+fn uart16550_rx_ready(base: int, stride: int) -> int {
+    return ((mmio_read8(base + UART_LSR * stride) & UART_LSR_DR) != 0) ? 1 : 0;
+}
+
+fn uart16550_putc(base: int, stride: int, ch: int, max_spins: int) -> int {
+    for (let i: int = 0; i < max_spins; i += 1) {
+        if uart16550_tx_ready(base, stride) != 0 {
+            mmio_write8(base + UART_RBR_THR * stride, ch & 0xFF);
+            return 0;
+        }
+        cpu_pause();
+    }
+    return -1;
+}
+
+fn uart16550_getc(base: int, stride: int, max_spins: int) -> int {
+    for (let i: int = 0; i < max_spins; i += 1) {
+        if uart16550_rx_ready(base, stride) != 0 {
+            return mmio_read8(base + UART_RBR_THR * stride) & 0xFF;
+        }
+        cpu_pause();
+    }
+    return -1;
+}
+
+fn uart16550_write(base: int, stride: int, buf: int, len: int, max_spins: int) -> int {
+    if base == 0 || buf == 0 || len < 0 { return -1; }
+    for (let i: int = 0; i < len; i += 1) {
+        if uart16550_putc(base, stride, load8(buf + i), max_spins) != 0 { return i; }
+    }
+    return len;
+}
+
+fn uart16550_read(base: int, stride: int, buf: int, max_len: int, max_spins: int) -> int {
+    if base == 0 || buf == 0 || max_len < 0 { return -1; }
+    let got = 0;
+    for (let i: int = 0; i < max_len; i += 1) {
+        let ch = uart16550_getc(base, stride, max_spins);
+        if ch < 0 { break; }
+        store8(buf + got, ch);
+        got += 1;
+    }
+    return got;
+}
+
+// -------------------- I2C / SMBus Controller ----------------------------
+
+const I2C_M_WRITE      = 0;
+const I2C_M_RD         = 1;
+
+// Register offsets for standardized Atherium MMIO I2C bridge
+const I2C_REG_CTRL     = 0x00;
+const I2C_REG_STAT     = 0x04;
+const I2C_REG_ADDR     = 0x08;
+const I2C_REG_TXDATA   = 0x0C;
+const I2C_REG_RXDATA   = 0x10;
+const I2C_REG_CLKDIV   = 0x14;
+
+const I2C_STAT_BUSY    = 1;
+const I2C_STAT_ACK_ERR = 2;
+
+struct I2cMsg {
+    addr: int,
+    flags: int,
+    len: int,
+    buf: int
+}
+
+fn i2c_msg_set(m: *I2cMsg, addr: int, flags: int, buf: int, len: int) -> int {
+    if m == 0 || addr < 0 || addr > 0x3FF || len < 0 { return -1; }
+    m.addr = addr;
+    m.flags = flags;
+    m.len = len;
+    m.buf = buf;
+    return 0;
+}
+
+fn i2c_mmio_init(base: int, clk_div: int) -> int {
+    if base == 0 || clk_div <= 0 { return -1; }
+    mmio_write32(base + I2C_REG_CLKDIV, clk_div & 0xFFFF);
+    mmio_write32(base + I2C_REG_CTRL, 1);
+    mem_fence();
+    return 0;
+}
+
+fn i2c_mmio_xfer(base: int, m: *I2cMsg, max_spins: int) -> int {
+    if base == 0 || m == 0 || (m.len > 0 && m.buf == 0) { return -1; }
+    let is_rd = (m.flags & I2C_M_RD) != 0 ? 1 : 0;
+    mmio_write32(base + I2C_REG_ADDR, ((m.addr & 0x7F) << 1) | is_rd);
+    for (let i: int = 0; i < m.len; i += 1) {
+        if is_rd == 0 {
+            mmio_write32(base + I2C_REG_TXDATA, load8(m.buf + i) & 0xFF);
+        }
+        let go_cmd = (i == 0 ? 2 : 0) | ((i + 1 == m.len) ? 4 : 0) | 1;
+        mmio_write32(base + I2C_REG_CTRL, go_cmd);
+        let ok = 0;
+        for (let s: int = 0; s < max_spins; s += 1) {
+            let st = mmio_read32(base + I2C_REG_STAT);
+            if (st & I2C_STAT_ACK_ERR) != 0 { return -2; }
+            if (st & I2C_STAT_BUSY) == 0 { ok = 1; break; }
+            cpu_pause();
+        }
+        if ok == 0 { return -3; }
+        if is_rd != 0 {
+            store8(m.buf + i, mmio_read32(base + I2C_REG_RXDATA) & 0xFF);
+        }
+    }
+    return m.len;
+}
+
+// -------------------- SPI Full-Duplex Controller ------------------------
+
+const SPI_REG_CTRL     = 0x00;
+const SPI_REG_STAT     = 0x04;
+const SPI_REG_TXDATA   = 0x08;
+const SPI_REG_RXDATA   = 0x0C;
+const SPI_REG_CS       = 0x10;
+
+const SPI_STAT_BUSY    = 1;
+
+fn spi_mmio_init(base: int, mode0_3: int, clk_div: int) -> int {
+    if base == 0 || mode0_3 < 0 || mode0_3 > 3 || clk_div <= 0 { return -1; }
+    mmio_write32(base + SPI_REG_CTRL, ((clk_div & 0xFF) << 8) | ((mode0_3 & 3) << 1) | 1);
+    mmio_write32(base + SPI_REG_CS, 0xFFFFFFFF);
+    mem_fence();
+    return 0;
+}
+
+fn spi_cs_select(base: int, cs_idx: int, active: int) -> int {
+    if base == 0 || cs_idx < 0 || cs_idx >= 32 { return -1; }
+    let mask = active != 0 ? (~(1 << cs_idx)) : 0xFFFFFFFF;
+    mmio_write32(base + SPI_REG_CS, mask & 0xFFFFFFFF);
+    mem_fence();
+    return 0;
+}
+
+fn spi_xfer_byte(base: int, tx_byte: int, max_spins: int) -> int {
+    mmio_write32(base + SPI_REG_TXDATA, tx_byte & 0xFF);
+    for (let s: int = 0; s < max_spins; s += 1) {
+        if (mmio_read32(base + SPI_REG_STAT) & SPI_STAT_BUSY) == 0 {
+            return mmio_read32(base + SPI_REG_RXDATA) & 0xFF;
+        }
+        cpu_pause();
+    }
+    return -1;
+}
+
+fn spi_xfer_buf(base: int, tx_buf: int, rx_buf: int, len: int, max_spins: int) -> int {
+    if base == 0 || len < 0 { return -1; }
+    for (let i: int = 0; i < len; i += 1) {
+        let tx = tx_buf != 0 ? (load8(tx_buf + i) & 0xFF) : 0xFF;
+        let rx = spi_xfer_byte(base, tx, max_spins);
+        if rx < 0 { return -1; }
+        if rx_buf != 0 { store8(rx_buf + i, rx); }
+    }
+    return len;
+}
+
+// -------------------- GPIO Bank & PWM Channel ---------------------------
+
+const GPIO_REG_DIR     = 0x00; // 1=output, 0=input
+const GPIO_REG_IN      = 0x04;
+const GPIO_REG_OUT     = 0x08;
+const GPIO_REG_SET     = 0x0C;
+const GPIO_REG_CLR     = 0x10;
+
+fn gpio_set_dir(base: int, pin: int, is_out: int) -> int {
+    if base == 0 || pin < 0 || pin >= 32 { return -1; }
+    let cur = mmio_read32(base + GPIO_REG_DIR);
+    let bit = 1 << pin;
+    let nxt = is_out != 0 ? (cur | bit) : (cur & (~bit));
+    mmio_write32(base + GPIO_REG_DIR, nxt & 0xFFFFFFFF);
+    return 0;
+}
+
+fn gpio_write_pin(base: int, pin: int, val: int) -> int {
+    if base == 0 || pin < 0 || pin >= 32 { return -1; }
+    let bit = (1 << pin) & 0xFFFFFFFF;
+    mmio_write32(base + (val != 0 ? GPIO_REG_SET : GPIO_REG_CLR), bit);
+    return 0;
+}
+
+fn gpio_read_pin(base: int, pin: int) -> int {
+    if base == 0 || pin < 0 || pin >= 32 { return -1; }
+    return (mmio_read32(base + GPIO_REG_IN) >>> pin) & 1;
+}
+
+fn gpio_set_mask(base: int, mask: int) -> int {
+    if base == 0 { return -1; }
+    mmio_write32(base + GPIO_REG_SET, mask & 0xFFFFFFFF);
+    return 0;
+}
+
+fn gpio_clear_mask(base: int, mask: int) -> int {
+    if base == 0 { return -1; }
+    mmio_write32(base + GPIO_REG_CLR, mask & 0xFFFFFFFF);
+    return 0;
+}
+
+const PWM_REG_CTRL     = 0x00;
+const PWM_REG_PERIOD   = 0x04;
+const PWM_REG_DUTY     = 0x08;
+
+fn pwm_configure(base: int, chan: int, period_ticks: int, duty_ticks: int) -> int {
+    if base == 0 || chan < 0 || period_ticks <= 0 || duty_ticks < 0 || duty_ticks > period_ticks { return -1; }
+    let cb = base + chan * 16;
+    mmio_write32(cb + PWM_REG_PERIOD, period_ticks & 0xFFFFFFFF);
+    mmio_write32(cb + PWM_REG_DUTY, duty_ticks & 0xFFFFFFFF);
+    mem_fence();
+    return 0;
+}
+
+fn pwm_set_duty(base: int, chan: int, duty_ticks: int) -> int {
+    if base == 0 || chan < 0 || duty_ticks < 0 { return -1; }
+    let cb = base + chan * 16;
+    let per = mmio_read32(cb + PWM_REG_PERIOD) & 0xFFFFFFFF;
+    if duty_ticks > per { return -1; }
+    mmio_write32(cb + PWM_REG_DUTY, duty_ticks & 0xFFFFFFFF);
+    return 0;
+}
+
+fn pwm_enable(base: int, chan: int, en: int) -> int {
+    if base == 0 || chan < 0 { return -1; }
+    mmio_write32(base + chan * 16 + PWM_REG_CTRL, en != 0 ? 1 : 0);
+    return 0;
+}
