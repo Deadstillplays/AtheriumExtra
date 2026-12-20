@@ -1,0 +1,651 @@
+// android_pkg.athlib — Pure-Atherium Android Packaging Toolchain Support
+// Implements:
+//   - Binary Android XML (`AXML`, RES_XML_TYPE 0x0003) manifest compiler
+//   - Binary `resources.arsc` (RES_TABLE_TYPE 0x0002) compiler
+//   - Minimal Dalvik `classes.dex` (dex\n035\0 with real SHA-1 + Adler-32 checksums)
+//   - APK Signature Scheme v2 (`APK Sig Block 42` + ID 0x7109871a, ECDSA P-256 + X.509)
+//   - Host Android SDK / NDK / bundletool auto-discovery helper
+// Zero libc, 5-engine & WATH bit-exact (SDK discovery degrades gracefully on WATH/sandbox).
+
+use alloc;
+use crypto;
+use crypto_ext;
+use deflate;
+
+inline fn _ap_w16(p: int, v: int) {
+    store8(p + 0, v & 255);
+    store8(p + 1, (v >>> 8) & 255);
+}
+inline fn _ap_w32(p: int, v: int) {
+    store8(p + 0, v & 255); store8(p + 1, (v >>> 8) & 255);
+    store8(p + 2, (v >>> 16) & 255); store8(p + 3, (v >>> 24) & 255);
+}
+inline fn _ap_w64(p: int, v: int) {
+    _ap_w32(p, v);
+    _ap_w32(p + 4, v >>> 32);
+}
+inline fn _ap_r16(p: int) -> int {
+    return (load8(p) & 255) | ((load8(p + 1) & 255) << 8);
+}
+inline fn _ap_r32(p: int) -> int {
+    return (load8(p) & 255) | ((load8(p + 1) & 255) << 8) |
+           ((load8(p + 2) & 255) << 16) | ((load8(p + 3) & 255) << 24);
+}
+inline fn _ap_r64(p: int) -> int {
+    return _ap_r32(p) | (_ap_r32(p + 4) << 32);
+}
+
+// ============================================================================
+// 1. UTF-16LE RES_STRING_POOL_TYPE Writer
+// ============================================================================
+
+fn _ap_write_strpool(out: int, cap: int, strs: int, nstr: int) -> int {
+    if (cap < 28 + nstr * 4) { return -1; }
+    let hdr_sz: int = 28;
+    let offs_off: int = hdr_sz;
+    let data_start: int = hdr_sz + nstr * 4;
+    let cur: int = data_start;
+    for (let i: int = 0; i < nstr; i += 1) {
+        let s: int = load64(strs + i * 8);
+        let slen: int = (s != 0) ? str_len(s) : 0;
+        let need: int = 2 + slen * 2 + 2;
+        if (cur + need > cap) { return -1; }
+        _ap_w32(out + offs_off + i * 4, cur - data_start);
+        _ap_w16(out + cur, slen);
+        for (let j: int = 0; j < slen; j += 1) {
+            _ap_w16(out + cur + 2 + j * 2, load8(s + j) & 255);
+        }
+        _ap_w16(out + cur + 2 + slen * 2, 0);
+        cur += need;
+    }
+    while ((cur & 3) != 0) {
+        if (cur >= cap) { return -1; }
+        store8(out + cur, 0);
+        cur += 1;
+    }
+    _ap_w16(out + 0, 0x0001);      // RES_STRING_POOL_TYPE
+    _ap_w16(out + 2, hdr_sz);
+    _ap_w32(out + 4, cur);
+    _ap_w32(out + 8, nstr);        // stringCount
+    _ap_w32(out + 12, 0);          // styleCount
+    _ap_w32(out + 16, 0);          // UTF-16LE flags
+    _ap_w32(out + 20, data_start); // stringsStart
+    _ap_w32(out + 24, 0);          // stylesStart
+    return cur;
+}
+
+// ============================================================================
+// 2. Binary AndroidManifest.xml (AXML) Compiler
+// ============================================================================
+
+fn _ax_emit_tag_start(out: int, pos: int, cap: int, line_no: int, ns: int, name: int, n_attrs: int, attrs: int) -> int {
+    let chunk_sz: int = 36 + n_attrs * 20;
+    if (pos + chunk_sz > cap) { return -1; }
+    let p: int = out + pos;
+    _ap_w16(p + 0, 0x0102); _ap_w16(p + 2, 16); _ap_w32(p + 4, chunk_sz);
+    _ap_w32(p + 8, line_no); _ap_w32(p + 12, 0xFFFFFFFF);
+    _ap_w32(p + 16, ns); _ap_w32(p + 20, name);
+    _ap_w16(p + 24, 20); _ap_w16(p + 26, 20); // attributeStart, attributeSize
+    _ap_w16(p + 28, n_attrs); _ap_w16(p + 30, 0); _ap_w16(p + 32, 0); _ap_w16(p + 34, 0);
+    for (let i: int = 0; i < n_attrs; i += 1) {
+        let ap: int = p + 36 + i * 20;
+        let a_ns: int   = load64(attrs + i * 40 + 0);
+        let a_name: int = load64(attrs + i * 40 + 8);
+        let a_raw: int  = load64(attrs + i * 40 + 16);
+        let a_type: int = load64(attrs + i * 40 + 24);
+        let a_data: int = load64(attrs + i * 40 + 32);
+        _ap_w32(ap + 0, a_ns); _ap_w32(ap + 4, a_name); _ap_w32(ap + 8, a_raw);
+        _ap_w16(ap + 12, 8); store8(ap + 14, 0); store8(ap + 15, a_type & 255);
+        _ap_w32(ap + 16, a_data);
+    }
+    return pos + chunk_sz;
+}
+
+fn _ax_emit_tag_end(out: int, pos: int, cap: int, line_no: int, ns: int, name: int) -> int {
+    if (pos + 24 > cap) { return -1; }
+    let p: int = out + pos;
+    _ap_w16(p + 0, 0x0103); _ap_w16(p + 2, 16); _ap_w32(p + 4, 24);
+    _ap_w32(p + 8, line_no); _ap_w32(p + 12, 0xFFFFFFFF);
+    _ap_w32(p + 16, ns); _ap_w32(p + 20, name);
+    return pos + 24;
+}
+
+fn _ax_set_attr(attrs: int, idx: int, ns: int, name: int, raw: int, ty: int, data: int) {
+    let p: int = attrs + idx * 40;
+    store64(p + 0, ns); store64(p + 8, name); store64(p + 16, raw);
+    store64(p + 24, ty); store64(p + 32, data);
+}
+
+const _AX_RES_IDS: int[9] = [
+    0x0101021b, 0x0101021c, 0x0101020c, 0x01010270,
+    0x01010001, 0x01010003, 0x01010010, 0x01010024, 0x0101000c
+];
+
+// Compile binary AndroidManifest.xml (RES_XML_TYPE 0x0003). Returns size or -1 on error.
+fn axml_build_manifest(pkg_name: int, version_code: int, version_name: int,
+                       min_sdk: int, target_sdk: int, lib_name: int, has_code: int,
+                       out_buf: int, out_cap: int) -> int {
+    if (pkg_name == 0 || version_name == 0 || lib_name == 0 || out_buf == 0 || out_cap < 1024) { return -1; }
+    let strs: int[28];
+    // 0..8 map directly 1:1 to RES_XML_RESOURCE_MAP_TYPE entries!
+    strs[0]  = str_addr("versionCode");
+    strs[1]  = str_addr("versionName");
+    strs[2]  = str_addr("minSdkVersion");
+    strs[3]  = str_addr("targetSdkVersion");
+    strs[4]  = str_addr("label");
+    strs[5]  = str_addr("name");
+    strs[6]  = str_addr("exported");
+    strs[7]  = str_addr("value");
+    strs[8]  = str_addr("hasCode");
+    // 9..27 namespaces, tags, non-res attributes, and values
+    strs[9]  = str_addr("android");
+    strs[10] = str_addr("http://schemas.android.com/apk/res/android");
+    strs[11] = str_addr("manifest");
+    strs[12] = str_addr("package");
+    strs[13] = str_addr("uses-sdk");
+    strs[14] = str_addr("application");
+    strs[15] = str_addr("activity");
+    strs[16] = str_addr("meta-data");
+    strs[17] = str_addr("intent-filter");
+    strs[18] = str_addr("action");
+    strs[19] = str_addr("category");
+    strs[20] = pkg_name;
+    strs[21] = version_name;
+    strs[22] = lib_name;
+    strs[23] = str_addr("android.app.NativeActivity");
+    strs[24] = str_addr("android.app.lib_name");
+    strs[25] = str_addr("android.intent.action.MAIN");
+    strs[26] = str_addr("android.intent.category.LAUNCHER");
+    strs[27] = lib_name;
+
+    let pos: int = 8; // RES_XML_TYPE header
+    let sp_sz: int = _ap_write_strpool(out_buf + pos, out_cap - pos, strs, 28);
+    if (sp_sz < 0) { return -1; }
+    pos += sp_sz;
+
+    // RES_XML_RESOURCE_MAP_TYPE (0x0180) for string indices 0..8
+    let rmap_sz: int = 8 + 9 * 4;
+    if (pos + rmap_sz + 256 > out_cap) { return -1; }
+    _ap_w16(out_buf + pos + 0, 0x0180);
+    _ap_w16(out_buf + pos + 2, 8);
+    _ap_w32(out_buf + pos + 4, rmap_sz);
+    for (let i: int = 0; i < 9; i += 1) { _ap_w32(out_buf + pos + 8 + i * 4, _AX_RES_IDS[i]); }
+    pos += rmap_sz;
+
+    // START_NAMESPACE ("android" -> "http://schemas.android.com/apk/res/android")
+    _ap_w16(out_buf + pos + 0, 0x0100); _ap_w16(out_buf + pos + 2, 16); _ap_w32(out_buf + pos + 4, 24);
+    _ap_w32(out_buf + pos + 8, 2); _ap_w32(out_buf + pos + 12, 0xFFFFFFFF);
+    _ap_w32(out_buf + pos + 16, 9); _ap_w32(out_buf + pos + 20, 10);
+    pos += 24;
+
+    let attrs: int[15]; // up to 3 attrs * 5 ints
+    // <manifest package=pkg_name android:versionCode=... android:versionName=...>
+    _ax_set_attr(attrs, 0, 0xFFFFFFFF, 12, 20, 0x03, 20);
+    _ax_set_attr(attrs, 1, 10, 0, 0xFFFFFFFF, 0x10, version_code);
+    _ax_set_attr(attrs, 2, 10, 1, 21, 0x03, 21);
+    pos = _ax_emit_tag_start(out_buf, pos, out_cap, 2, 0xFFFFFFFF, 11, 3, attrs);
+    if (pos < 0) { return -1; }
+
+    // <uses-sdk android:minSdkVersion=... android:targetSdkVersion=.../>
+    _ax_set_attr(attrs, 0, 10, 2, 0xFFFFFFFF, 0x10, min_sdk);
+    _ax_set_attr(attrs, 1, 10, 3, 0xFFFFFFFF, 0x10, target_sdk);
+    pos = _ax_emit_tag_start(out_buf, pos, out_cap, 5, 0xFFFFFFFF, 13, 2, attrs);
+    pos = _ax_emit_tag_end(out_buf, pos, out_cap, 5, 0xFFFFFFFF, 13);
+
+    // <application android:label=@0x7f010000 (or string) android:hasCode=bool>
+    _ax_set_attr(attrs, 0, 10, 4, 27, 0x03, 27);
+    _ax_set_attr(attrs, 1, 10, 8, 0xFFFFFFFF, 0x12, has_code != 0 ? 0xFFFFFFFF : 0);
+    pos = _ax_emit_tag_start(out_buf, pos, out_cap, 6, 0xFFFFFFFF, 14, 2, attrs);
+
+    // <activity android:name="android.app.NativeActivity" android:exported="true">
+    _ax_set_attr(attrs, 0, 10, 5, 23, 0x03, 23);
+    _ax_set_attr(attrs, 1, 10, 6, 0xFFFFFFFF, 0x12, 0xFFFFFFFF);
+    pos = _ax_emit_tag_start(out_buf, pos, out_cap, 7, 0xFFFFFFFF, 15, 2, attrs);
+
+    // <meta-data android:name="android.app.lib_name" android:value=lib_name/>
+    _ax_set_attr(attrs, 0, 10, 5, 24, 0x03, 24);
+    _ax_set_attr(attrs, 1, 10, 7, 22, 0x03, 22);
+    pos = _ax_emit_tag_start(out_buf, pos, out_cap, 8, 0xFFFFFFFF, 16, 2, attrs);
+    pos = _ax_emit_tag_end(out_buf, pos, out_cap, 8, 0xFFFFFFFF, 16);
+
+    // <intent-filter><action .../><category .../></intent-filter>
+    pos = _ax_emit_tag_start(out_buf, pos, out_cap, 9, 0xFFFFFFFF, 17, 0, attrs);
+    _ax_set_attr(attrs, 0, 10, 5, 25, 0x03, 25);
+    pos = _ax_emit_tag_start(out_buf, pos, out_cap, 10, 0xFFFFFFFF, 18, 1, attrs);
+    pos = _ax_emit_tag_end(out_buf, pos, out_cap, 10, 0xFFFFFFFF, 18);
+    _ax_set_attr(attrs, 0, 10, 5, 26, 0x03, 26);
+    pos = _ax_emit_tag_start(out_buf, pos, out_cap, 11, 0xFFFFFFFF, 19, 1, attrs);
+    pos = _ax_emit_tag_end(out_buf, pos, out_cap, 11, 0xFFFFFFFF, 19);
+    pos = _ax_emit_tag_end(out_buf, pos, out_cap, 12, 0xFFFFFFFF, 17);
+
+    pos = _ax_emit_tag_end(out_buf, pos, out_cap, 13, 0xFFFFFFFF, 15);
+    pos = _ax_emit_tag_end(out_buf, pos, out_cap, 14, 0xFFFFFFFF, 14);
+    pos = _ax_emit_tag_end(out_buf, pos, out_cap, 15, 0xFFFFFFFF, 11);
+
+    // END_NAMESPACE
+    if (pos + 24 > out_cap) { return -1; }
+    _ap_w16(out_buf + pos + 0, 0x0101); _ap_w16(out_buf + pos + 2, 16); _ap_w32(out_buf + pos + 4, 24);
+    _ap_w32(out_buf + pos + 8, 15); _ap_w32(out_buf + pos + 12, 0xFFFFFFFF);
+    _ap_w32(out_buf + pos + 16, 9); _ap_w32(out_buf + pos + 20, 10);
+    pos += 24;
+
+    // Finalize RES_XML_TYPE file header
+    _ap_w16(out_buf + 0, 0x0003);
+    _ap_w16(out_buf + 2, 8);
+    _ap_w32(out_buf + 4, pos);
+    return pos;
+}
+
+// ============================================================================
+// 3. Binary `resources.arsc` (RES_TABLE_TYPE 0x0002) Compiler
+// ============================================================================
+
+fn arsc_build_minimal(pkg_name: int, app_label: int, out_buf: int, out_cap: int) -> int {
+    if (pkg_name == 0 || app_label == 0 || out_buf == 0 || out_cap < 1024) { return -1; }
+    let pos: int = 12; // RES_TABLE_TYPE header (12B)
+    let gstrs: int[1]; gstrs[0] = app_label;
+    let gsp_sz: int = _ap_write_strpool(out_buf + pos, out_cap - pos, gstrs, 1);
+    if (gsp_sz < 0) { return -1; }
+    pos += gsp_sz;
+
+    // RES_TABLE_PACKAGE_TYPE (0x0200, hdr=288B)
+    let pkg_off: int = pos;
+    let pkg_hdr: int = 288;
+    if (pkg_off + pkg_hdr + 256 > out_cap) { return -1; }
+    mem_fill(out_buf + pkg_off, pkg_hdr, 0);
+    _ap_w16(out_buf + pkg_off + 0, 0x0200);
+    _ap_w16(out_buf + pkg_off + 2, pkg_hdr);
+    _ap_w32(out_buf + pkg_off + 8, 0x7F); // App package ID 0x7f
+    let plen: int = str_len(pkg_name);
+    if (plen > 127) { plen = 127; }
+    for (let i: int = 0; i < plen; i += 1) {
+        _ap_w16(out_buf + pkg_off + 12 + i * 2, load8(pkg_name + i) & 255);
+    }
+    pos += pkg_hdr;
+
+    let type_strings_off: int = pos - pkg_off;
+    let tstrs: int[1]; tstrs[0] = str_addr("string");
+    let tsp_sz: int = _ap_write_strpool(out_buf + pos, out_cap - pos, tstrs, 1);
+    if (tsp_sz < 0) { return -1; }
+    pos += tsp_sz;
+
+    let key_strings_off: int = pos - pkg_off;
+    let kstrs: int[1]; kstrs[0] = str_addr("app_name");
+    let ksp_sz: int = _ap_write_strpool(out_buf + pos, out_cap - pos, kstrs, 1);
+    if (ksp_sz < 0) { return -1; }
+    pos += ksp_sz;
+
+    // RES_TABLE_TYPE_SPEC_TYPE (0x0202, hdr=16B, 1 entry = 20B)
+    if (pos + 20 + 92 > out_cap) { return -1; }
+    _ap_w16(out_buf + pos + 0, 0x0202); _ap_w16(out_buf + pos + 2, 16); _ap_w32(out_buf + pos + 4, 20);
+    store8(out_buf + pos + 8, 1); store8(out_buf + pos + 9, 0); _ap_w16(out_buf + pos + 10, 0);
+    _ap_w32(out_buf + pos + 12, 1); _ap_w32(out_buf + pos + 16, 0);
+    pos += 20;
+
+    // RES_TABLE_TYPE_TYPE (0x0201, hdr=76B with 56B ResTable_config, offset table 4B, 1 entry 16B = 96B)
+    let typ_hdr: int = 76;
+    let entries_start: int = typ_hdr + 4; // 80
+    let typ_sz: int = entries_start + 16; // 96
+    mem_fill(out_buf + pos, typ_sz, 0);
+    _ap_w16(out_buf + pos + 0, 0x0201); _ap_w16(out_buf + pos + 2, typ_hdr); _ap_w32(out_buf + pos + 4, typ_sz);
+    store8(out_buf + pos + 8, 1); _ap_w32(out_buf + pos + 12, 1); _ap_w32(out_buf + pos + 16, entries_start);
+    _ap_w32(out_buf + pos + 20, 56); // ResTable_config.size
+    _ap_w32(out_buf + pos + typ_hdr, 0); // entry 0 offset = 0
+    let ep: int = out_buf + pos + entries_start;
+    _ap_w16(ep + 0, 8); _ap_w16(ep + 2, 0); _ap_w32(ep + 4, 0); // ResTable_entry key=0 ("app_name")
+    _ap_w16(ep + 8, 8); store8(ep + 10, 0); store8(ep + 11, 0x03); _ap_w32(ep + 12, 0); // TYPE_STRING data=0
+    pos += typ_sz;
+
+    // Patch Package & Table headers
+    _ap_w32(out_buf + pkg_off + 4, pos - pkg_off);
+    _ap_w32(out_buf + pkg_off + 268, type_strings_off);
+    _ap_w32(out_buf + pkg_off + 272, 1);
+    _ap_w32(out_buf + pkg_off + 276, key_strings_off);
+    _ap_w32(out_buf + pkg_off + 280, 1);
+
+    _ap_w16(out_buf + 0, 0x0002);
+    _ap_w16(out_buf + 2, 12);
+    _ap_w32(out_buf + 4, pos);
+    _ap_w32(out_buf + 8, 1); // packageCount = 1
+    return pos;
+}
+
+// ============================================================================
+// 4. Minimal Dalvik `classes.dex` Builder (with valid SHA-1 & Adler-32)
+// ============================================================================
+
+fn dex_build_minimal(class_desc: int, out_buf: int, out_cap: int) -> int {
+    if (class_desc == 0 || out_buf == 0 || out_cap < 512) { return -1; }
+    let dlen: int = str_len(class_desc);
+    if (dlen < 3 || dlen > 120) { return -1; }
+    // Layout: header(112B), string_id(4B @112), type_id(4B @116), class_def(32B @120),
+    //         string_data (@152, 4-aligned), map_list (@map_off)
+    let str_off: int = 152;
+    let sdata_len: int = 1 + dlen + 1;
+    let map_off: int = (str_off + sdata_len + 3) & (-4);
+    let map_cnt: int = 5;
+    let file_sz: int = map_off + 4 + map_cnt * 12;
+    if (file_sz > out_cap) { return -1; }
+    mem_fill(out_buf, file_sz, 0);
+
+    // Magic "dex\n035\0"
+    mem_copy(out_buf, str_addr("dex\n035"), 7); store8(out_buf + 7, 0);
+    _ap_w32(out_buf + 32, file_sz);
+    _ap_w32(out_buf + 36, 112);        // header_size
+    _ap_w32(out_buf + 40, 0x12345678); // ENDIAN_CONSTANT
+    _ap_w32(out_buf + 52, map_off);
+    _ap_w32(out_buf + 56, 1); _ap_w32(out_buf + 60, 112); // string_ids
+    _ap_w32(out_buf + 64, 1); _ap_w32(out_buf + 68, 116); // type_ids
+    _ap_w32(out_buf + 96, 1); _ap_w32(out_buf + 100, 120);// class_defs
+    _ap_w32(out_buf + 104, file_sz - 152); _ap_w32(out_buf + 108, 152);
+
+    _ap_w32(out_buf + 112, str_off); // string_id[0]
+    _ap_w32(out_buf + 116, 0);       // type_id[0] -> string[0]
+    // class_def[0]: class_idx=0, access_flags=PUBLIC(1), superclass=NO_INDEX(-1)
+    _ap_w32(out_buf + 120, 0); _ap_w32(out_buf + 124, 1); _ap_w32(out_buf + 128, 0xFFFFFFFF);
+    _ap_w32(out_buf + 136, 0xFFFFFFFF);
+
+    // MUTF-8 string_data_item (uleb128 len + bytes + NUL)
+    store8(out_buf + str_off, dlen & 127);
+    mem_copy(out_buf + str_off + 1, class_desc, dlen);
+    store8(out_buf + str_off + 1 + dlen, 0);
+
+    // map_list: HEADER_ITEM(0), STRING_ID_ITEM(1), TYPE_ID_ITEM(2), CLASS_DEF_ITEM(6), STRING_DATA_ITEM(0x2002), MAP_LIST(0x1000)
+    // Emit 5 items: HEADER, STRING_ID, TYPE_ID, CLASS_DEF, MAP_LIST
+    _ap_w32(out_buf + map_off, map_cnt);
+    let mp: int = out_buf + map_off + 4;
+    _ap_w16(mp + 0,  0x0000); _ap_w32(mp + 4, 1); _ap_w32(mp + 8, 0);
+    _ap_w16(mp + 12, 0x0001); _ap_w32(mp + 16, 1); _ap_w32(mp + 20, 112);
+    _ap_w16(mp + 24, 0x0002); _ap_w32(mp + 28, 1); _ap_w32(mp + 32, 116);
+    _ap_w16(mp + 36, 0x0006); _ap_w32(mp + 40, 1); _ap_w32(mp + 44, 120);
+    _ap_w16(mp + 48, 0x1000); _ap_w32(mp + 52, 1); _ap_w32(mp + 56, map_off);
+
+    // Real SHA-1 over [32..file_sz) and Adler-32 over [12..file_sz)
+    sha1_hash(out_buf + 32, file_sz - 32, out_buf + 12);
+    let adl: int = deflate_adler32(out_buf + 12, file_sz - 12);
+    _ap_w32(out_buf + 8, adl);
+    return file_sz;
+}
+
+// ============================================================================
+// 5. APK Signature Scheme v2 Signer & Verifier (ECDSA P-256 + SHA-256)
+// ============================================================================
+
+fn _apkv2_find_eocd(apk: int, apk_len: int) -> int {
+    if (apk == 0 || apk_len < 22) { return -1; }
+    let min_off: int = apk_len - 65557;
+    if (min_off < 0) { min_off = 0; }
+    let p: int = apk_len - 22;
+    while (p >= min_off) {
+        if (_ap_r32(apk + p) == 0x06054B50) {
+            let clen: int = _ap_r16(apk + p + 20);
+            if (p + 22 + clen == apk_len) { return p; }
+        }
+        p -= 1;
+    }
+    return -1;
+}
+
+fn _apkv2_hash_section(top_ctx: int, ptr: int, len: int) {
+    let off: int = 0;
+    let cctx: u8[112];
+    let hdr: u8[5];
+    let dig: u8[32];
+    while (off < len) {
+        let take: int = len - off;
+        if (take > 1048576) { take = 1048576; }
+        store8(hdr, 0xA5);
+        _ap_w32(hdr + 1, take);
+        sha256_init(cctx);
+        sha256_update(cctx, hdr, 5);
+        sha256_update(cctx, ptr + off, take);
+        sha256_final(cctx, dig);
+        sha256_update(top_ctx, dig, 32);
+        off += take;
+    }
+}
+
+fn _apkv2_content_digest(sec1: int, s1_len: int, sec3: int, s3_len: int, sec4: int, s4_len: int, out32: int) {
+    let c1: int = (s1_len > 0) ? ((s1_len + 1048575) / 1048576) : 0;
+    let c3: int = (s3_len > 0) ? ((s3_len + 1048575) / 1048576) : 0;
+    let c4: int = (s4_len > 0) ? ((s4_len + 1048575) / 1048576) : 0;
+    let thdr: u8[5];
+    store8(thdr, 0x5A);
+    _ap_w32(thdr + 1, c1 + c3 + c4);
+    let top_ctx: u8[112];
+    sha256_init(top_ctx);
+    sha256_update(top_ctx, thdr, 5);
+    _apkv2_hash_section(top_ctx, sec1, s1_len);
+    _apkv2_hash_section(top_ctx, sec3, s3_len);
+    _apkv2_hash_section(top_ctx, sec4, s4_len);
+    sha256_final(top_ctx, out32);
+}
+
+// Wrap `in_apk` with an Android APK Signature Scheme v2 block (ECDSA P-256 + self-signed X.509 cert).
+// Writes signed APK into `out_apk[0..out_cap)` and returns total length, or -1 on error.
+fn apk_v2_sign_zip(in_apk: int, in_len: int, priv32: int, pub65: int, cn_str: int,
+                   out_apk: int, out_cap: int) -> int {
+    if (in_apk == 0 || out_apk == 0 || priv32 == 0 || pub65 == 0 || cn_str == 0) { return -1; }
+    let eocd_off: int = _apkv2_find_eocd(in_apk, in_len);
+    if (eocd_off < 0) { return -1; }
+    let cd_sz: int  = _ap_r32(in_apk + eocd_off + 12);
+    let cd_off: int = _ap_r32(in_apk + eocd_off + 16);
+    if (cd_off < 0 || cd_sz < 0 || cd_off + cd_sz > eocd_off) { return -1; }
+
+    let eocd_len: int = in_len - eocd_off;
+    let digest32: u8[32];
+    _apkv2_content_digest(in_apk, cd_off, in_apk + cd_off, eocd_off - cd_off, in_apk + eocd_off, eocd_len, digest32);
+
+    let cert_der: u8[512];
+    let cert_len: int = p256_x509_self_signed(priv32, pub65, cn_str, cert_der, 512);
+    if (cert_len < 0) { return -1; }
+
+    // SignedData: digests(len32 + pair(len32 + alg=0x0201 + dlen32 + 32B)) + certs(len32 + clen32 + cert) + attrs(0)
+    let sd: u8[640];
+    let dig_pair_len: int = 12 + 32; // alg(4) + len(4) + 32 + prefix len(4) inside digests seq
+    _ap_w32(sd + 0,  4 + 4 + 4 + 32); // digests_seq len = 44
+    _ap_w32(sd + 4,  40);             // digest entry len = 40
+    _ap_w32(sd + 8,  0x0201);         // ECDSA_WITH_SHA256
+    _ap_w32(sd + 12, 32);             // digest bytes len
+    mem_copy(sd + 16, digest32, 32);
+    let sp: int = 48;
+    _ap_w32(sd + sp, 4 + cert_len); sp += 4;
+    _ap_w32(sd + sp, cert_len); sp += 4;
+    mem_copy(sd + sp, cert_der, cert_len); sp += cert_len;
+    _ap_w32(sd + sp, 0); sp += 4;     // additional attributes len = 0
+    let sd_len: int = sp;
+
+    let sd_hash: u8[32]; sha256(sd, sd_len, sd_hash);
+    let raw_sig64: u8[64];
+    if (p256_sign(priv32, sd_hash, 0, raw_sig64) != 0) { return -1; }
+    let der_ints: u8[72];
+    let rl: int = _p256_der_int_u256(der_ints, 36, raw_sig64);
+    let sl: int = _p256_der_int_u256(der_ints + rl, 72 - rl, raw_sig64 + 32);
+    let der_sig: u8[76];
+    let dsig_len: int = _p256_der_wrap(der_sig, 76, 0x30, der_ints, rl + sl);
+    if (dsig_len < 0) { return -1; }
+
+    // SPKI DER (91 bytes exact)
+    let spki: u8[91];
+    for (let i: int = 0; i < 26; i += 1) { store8(spki + i, _P256_SPKI_HDR[i]); }
+    mem_copy(spki + 26, pub65, 65);
+
+    // Signer = len(sd) + sd + len(sigs) + [len(pair) + alg + len(dsig) + dsig] + len(spki) + spki
+    let sig_entry_len: int = 4 + 4 + dsig_len;
+    let sigs_seq_len: int = 4 + sig_entry_len;
+    let signer_len: int = 4 + sd_len + 4 + sigs_seq_len + 4 + 91;
+    let signers_len: int = 4 + signer_len;
+    let pair_len: int = 4 + 4 + signers_len; // id(4) + len32(signers) + signers
+    // Pad total APK Signing Block (8 + 8 + pair_len + pad_pair + 24) to multiple of 4096 bytes
+    let raw_blk_bytes: int = 8 + 8 + pair_len + 24;
+    let rem: int = raw_blk_bytes & 4095;
+    let pad_zeros: int = 0;
+    let has_pad: int = 0;
+    if (rem != 0) {
+        let need_pad: int = 4096 - rem;
+        if (need_pad < 12) { need_pad += 4096; }
+        pad_zeros = need_pad - 12;
+        has_pad = 1;
+    }
+    let pairs_tot: int = 8 + pair_len + (has_pad != 0 ? (12 + pad_zeros) : 0);
+    let blk_u64_sz: int = pairs_tot + 24; // excludes initial 8-byte size field
+    let blk_total: int  = 8 + blk_u64_sz;
+    let total_out: int  = in_len + blk_total;
+    if (total_out > out_cap) { return -1; }
+
+    mem_copy(out_apk, in_apk, cd_off);
+    let bp: int = out_apk + cd_off;
+    mem_fill(bp, blk_total, 0);
+    _ap_w64(bp + 0, blk_u64_sz);
+    let wp: int = bp + 8;
+    _ap_w64(wp + 0, pair_len); wp += 8;
+    _ap_w32(wp + 0, 0x7109871A); wp += 4; // APK Signature Scheme v2 ID
+    _ap_w32(wp + 0, 4 + signer_len); wp += 4; // Signers sequence length prefix
+    _ap_w32(wp + 0, signer_len); wp += 4;     // First Signer length prefix
+    _ap_w32(wp + 0, sd_len); mem_copy(wp + 4, sd, sd_len); wp += 4 + sd_len;
+    _ap_w32(wp + 0, sigs_seq_len); wp += 4;
+    _ap_w32(wp + 0, sig_entry_len); _ap_w32(wp + 4, 0x0201); _ap_w32(wp + 8, dsig_len);
+    mem_copy(wp + 12, der_sig, dsig_len); wp += 12 + dsig_len;
+    _ap_w32(wp + 0, 91); mem_copy(wp + 4, spki, 91); wp += 95;
+    if (has_pad != 0) {
+        _ap_w64(wp + 0, 4 + pad_zeros);
+        _ap_w32(wp + 8, 0x42726577); // Verity padding ID
+    }
+    _ap_w64(bp + blk_total - 24, blk_u64_sz);
+    mem_copy(bp + blk_total - 16, str_addr("APK Sig Block 42"), 16);
+
+    // Copy Section 3 (CD) + Section 4 (EOCD) and patch EOCD cd_off
+    mem_copy(out_apk + cd_off + blk_total, in_apk + cd_off, in_len - cd_off);
+    let new_eocd: int = out_apk + eocd_off + blk_total;
+    _ap_w32(new_eocd + 16, cd_off + blk_total);
+    return total_out;
+}
+
+fn _apkv2_parse_der_sig(der: int, dlen: int, out64: int) -> int {
+    if (dlen < 8 || (load8(der) & 255) != 0x30) { return 0; }
+    let slen: int = load8(der + 1) & 255;
+    if (slen + 2 != dlen) { return 0; }
+    let p: int = 2;
+    for (let comp: int = 0; comp < 2; comp += 1) {
+        if (p + 2 > dlen || (load8(der + p) & 255) != 0x02) { return 0; }
+        let ilen: int = load8(der + p + 1) & 255; p += 2;
+        if (ilen <= 0 || p + ilen > dlen) { return 0; }
+        let s: int = p; let n: int = ilen;
+        while (n > 32 && (load8(der + s) & 255) == 0) { s += 1; n -= 1; }
+        if (n > 32) { return 0; }
+        mem_fill(out64 + comp * 32, 32, 0);
+        mem_copy(out64 + comp * 32 + (32 - n), der + s, n);
+        p += ilen;
+    }
+    return (p == dlen) ? 1 : 0;
+}
+
+// Verify an Android APK Signature Scheme v2 signed archive.
+// Returns 1 if valid ECDSA P-256 signature + SHA-256 content digest matches, 0 otherwise.
+fn apk_v2_verify_zip(apk: int, apk_len: int) -> int {
+    if (apk == 0 || apk_len < 64) { return 0; }
+    let eocd_off: int = _apkv2_find_eocd(apk, apk_len);
+    if (eocd_off < 0) { return 0; }
+    let cd_sz: int  = _ap_r32(apk + eocd_off + 12);
+    let cd_off: int = _ap_r32(apk + eocd_off + 16);
+    if (cd_off < 32 || cd_sz < 0 || cd_off + cd_sz > eocd_off) { return 0; }
+    if (mem_cmp(apk + cd_off - 16, str_addr("APK Sig Block 42"), 16) != 0) { return 0; }
+    let blk_sz: int = _ap_r64(apk + cd_off - 24);
+    if (blk_sz < 32 || blk_sz > cd_off - 8) { return 0; }
+    let blk_start: int = cd_off - 8 - blk_sz;
+    if (_ap_r64(apk + blk_start) != blk_sz) { return 0; }
+
+    // Walk pairs to locate ID 0x7109871a
+    let pos: int = blk_start + 8;
+    let pairs_end: int = cd_off - 24;
+    let v2_ptr: int = 0; let v2_len: int = 0;
+    while (pos + 12 <= pairs_end) {
+        let plen: int = _ap_r64(apk + pos);
+        if (plen < 4 || plen > pairs_end - (pos + 8)) { return 0; }
+        let id: int = _ap_r32(apk + pos + 8);
+        if (id == 0x7109871A) {
+            v2_ptr = apk + pos + 12; v2_len = plen - 4; break;
+        }
+        pos += 8 + plen;
+    }
+    if (v2_ptr == 0 || v2_len < 16) { return 0; }
+
+    // Parse Signers sequence length then first Signer
+    let seq_len: int = _ap_r32(v2_ptr);
+    if (seq_len < 16 || 4 + seq_len > v2_len) { return 0; }
+    let signer_len: int = _ap_r32(v2_ptr + 4);
+    if (signer_len < 12 || 4 + signer_len > seq_len) { return 0; }
+    let sp: int = v2_ptr + 8;
+    let sd_len: int = _ap_r32(sp);
+    if (sd_len < 16 || 4 + sd_len + 8 > signer_len) { return 0; }
+    let sd_ptr: int = sp + 4;
+    let sigs_off: int = 4 + sd_len;
+    let sigs_len: int = _ap_r32(sp + sigs_off);
+    if (sigs_len < 12 || sigs_off + 4 + sigs_len + 4 > signer_len) { return 0; }
+    let sep: int = sp + sigs_off + 4;
+    let slen: int = _ap_r32(sep);
+    if (slen < 8 || 4 + slen > sigs_len) { return 0; }
+    let sal_id: int = _ap_r32(sep + 4);
+    let dsig_len: int = _ap_r32(sep + 8);
+    if (sal_id != 0x0201 || 8 + dsig_len > slen) { return 0; }
+
+    let spki_off: int = sigs_off + 4 + sigs_len;
+    let spki_len: int = _ap_r32(sp + spki_off);
+    if (spki_len < 65 || spki_off + 4 + spki_len > signer_len) { return 0; }
+    let spki_ptr: int = sp + spki_off + 4;
+    if ((load8(spki_ptr + spki_len - 65) & 255) != 4) { return 0; }
+
+    // Verify ECDSA P-256 signature over SHA256(SignedData)
+    let raw_sig64: u8[64];
+    if (_apkv2_parse_der_sig(sep + 12, dsig_len, raw_sig64) == 0) { return 0; }
+    let sd_hash: u8[32]; sha256(sd_ptr, sd_len, sd_hash);
+    if (p256_verify(spki_ptr + spki_len - 65, sd_hash, raw_sig64) == 0) { return 0; }
+
+    // Extract digest matching 0x0201 from SignedData
+    let dseq_len: int = _ap_r32(sd_ptr);
+    if (dseq_len < 12 || 4 + dseq_len > sd_len) { return 0; }
+    let dentry_len: int = _ap_r32(sd_ptr + 4);
+    let dalg: int = _ap_r32(sd_ptr + 8);
+    let dbytes: int = _ap_r32(sd_ptr + 12);
+    if (dentry_len < 40 || dalg != 0x0201 || dbytes != 32 || 16 + 32 > sd_len) { return 0; }
+
+    // Verify chunked SHA-256 content digest across Sec 1, Sec 3, and Sec 4 (EOCD patched back to blk_start)
+    let eocd_copy: u8[64];
+    let eocd_len: int = apk_len - eocd_off;
+    if (eocd_len > 64) { return 0; }
+    mem_copy(eocd_copy, apk + eocd_off, eocd_len);
+    _ap_w32(eocd_copy + 16, blk_start);
+    let got_dig: u8[32];
+    _apkv2_content_digest(apk, blk_start, apk + cd_off, eocd_off - cd_off, eocd_copy, eocd_len, got_dig);
+    return mem_eq_ct(sd_ptr + 16, got_dig, 32);
+}
+
+// ============================================================================
+// 6. Host Android SDK / NDK / bundletool Auto-Discovery
+// ============================================================================
+
+// Checks ANDROID_HOME / ANDROID_SDK_ROOT / common SDK paths for apksigner/aapt2/zipalign/adb/bundletool/ndk.
+// Returns bitmask: 1=sdk_root_found, 2=apksigner, 4=zipalign, 8=aapt2, 16=adb, 32=ndk
+// Writes full bitmask to `out_flags_ptr` if non-null; returns 0 on sandboxed/no-env cleanly.
+fn _ap_as_str(p: int) -> str { return p; }
+
+fn android_detect_sdk_tools(out_flags_ptr: int) -> int {
+    let flags: int = 0;
+    let envb: u8[768];
+    let st: int[8];
+    let hlen: int = env_get("ANDROID_HOME", envb, 700);
+    if (hlen <= 0) { hlen = env_get("ANDROID_SDK_ROOT", envb, 700); }
+    if (hlen > 0 && hlen < 700 && file_stat(_ap_as_str(envb), st) == 0) {
+        flags |= 1;
+        mem_copy(envb + hlen, str_addr("/platform-tools/adb"), 20);
+        if (file_size(_ap_as_str(envb)) > 0) { flags |= 16; }
+        mem_copy(envb + hlen, str_addr("/ndk-bundle/ndk-build"), 22);
+        if (file_size(_ap_as_str(envb)) > 0) { flags |= 32; }
+    }
+    if (file_size("/usr/bin/adb") > 0)       { flags |= 16; }
+    if (file_size("/usr/bin/zipalign") > 0)  { flags |= 4; }
+    if (file_size("/usr/bin/apksigner") > 0) { flags |= 2; }
+    if (file_size("/usr/bin/aapt2") > 0)     { flags |= 8; }
+    if (out_flags_ptr != 0) { store64(out_flags_ptr, flags); }
+    return flags;
+}

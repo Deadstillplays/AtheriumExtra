@@ -28,6 +28,7 @@ fn _xml_ws(c: int) -> int {
 }
 
 fn xml_new(h: int, src: int, slen: int) -> int {
+    if (h == 0 || slen < 0 || slen > 0x0FFFFFFF || (slen > 0 && src == 0)) { return 0; }
     let xc: int = heap_alloc(h, 64);
     if (xc == 0) { return 0; }
     store64(xc, src);
@@ -45,13 +46,14 @@ fn xml_free(h: int, xc: int) {
     if (xc != 0) { heap_free(h, xc); }
 }
 
-fn xml_kind(xc: int) -> int     { return load64(xc + 24); }
-fn xml_name_ptr(xc: int) -> int { return load64(xc + 32); }
-fn xml_name_len(xc: int) -> int { return load64(xc + 40); }
-fn xml_attr_ptr(xc: int) -> int { return load64(xc + 48); }
-fn xml_attr_len(xc: int) -> int { return load64(xc + 56); }
+fn xml_kind(xc: int) -> int     { return xc != 0 ? load64(xc + 24) : XML_EOF; }
+fn xml_name_ptr(xc: int) -> int { return xc != 0 ? load64(xc + 32) : 0; }
+fn xml_name_len(xc: int) -> int { return xc != 0 ? load64(xc + 40) : 0; }
+fn xml_attr_ptr(xc: int) -> int { return xc != 0 ? load64(xc + 48) : 0; }
+fn xml_attr_len(xc: int) -> int { return xc != 0 ? load64(xc + 56) : 0; }
 
 fn xml_name_eq(xc: int, name: str) -> int {
+    if (xc == 0 || name == 0) { return 0; }
     let nl: int = str_len(name);
     if (load64(xc + 40) != nl) { return 0; }
     let p: int = load64(xc + 32);
@@ -64,7 +66,9 @@ fn xml_name_eq(xc: int, name: str) -> int {
 
 // Advance to next XML token. Returns XML_* kind (0 = EOF).
 fn xml_next(xc: int) -> int {
+    if (xc == 0) { return XML_EOF; }
     let src: int = load64(xc);
+    if (src == 0 && load64(xc + 8) > 0) { return XML_EOF; }
     let slen: int = load64(xc + 8);
     let pos: int = load64(xc + 16);
     store64(xc + 48, 0);
@@ -175,6 +179,7 @@ fn xml_decode_entities(h: int, src: int, slen: int, out_sb: int) {
                         let d: int = load8(ep + k);
                         if (d < 48 || d > 57) { ok = 0; break; }
                         code = code * 10 + (d - 48);
+                        if (code > 0x10FFFF) { ok = 0; break; }
                     }
                     if (ok && code > 0 && code < 128) {
                         sb_push_char(h, out_sb, code);

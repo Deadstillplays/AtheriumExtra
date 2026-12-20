@@ -152,6 +152,20 @@ fn uid_circle(h: int, dl: int, cx: int, cy: int, r: int, rgba: int) {
     store64(dl + 24, load64(dl + 24) + 1);
 }
 
+fn uid_line(h: int, dl: int, x0: int, y0: int, x1: int, y1: int, thick: int, rgba: int) {
+    if (!uid_reserve(h, dl, 15)) { return; }
+    let p: int = load64(dl) + load64(dl + 8);
+    store8(p, UID_LINE);
+    uid_wr_u16(p + 1, x0);
+    uid_wr_u16(p + 3, y0);
+    uid_wr_u16(p + 5, x1);
+    uid_wr_u16(p + 7, y1);
+    uid_wr_u16(p + 9, (thick < 1) ? 1 : thick);
+    uid_wr_u32(p + 11, rgba);
+    store64(dl + 8, load64(dl + 8) + 15);
+    store64(dl + 24, load64(dl + 24) + 1);
+}
+
 fn uid_grad_v(h: int, dl: int, x: int, y: int, w: int, ht: int, top_bot_ptr: int) {
     if (!uid_reserve(h, dl, 17)) { return; }
     let p: int = load64(dl) + load64(dl + 8);
@@ -236,7 +250,9 @@ fn uid_rasterize_rgba(dl: int, px_buf: int, cw: int, ch: int) -> int {
     let pos: int  = 0;
     let executed: int = 0;
 
-    // Simple clip rectangle (active clip box)
+    // Nested 16-deep clip stack intersecting nested push rectangles
+    let clip_x0: int[16]; let clip_y0: int[16]; let clip_x1: int[16]; let clip_y1: int[16];
+    let csp: int = 0;
     let cx0: int = 0; let cy0: int = 0; let cx1: int = cw; let cy1: int = ch;
 
     while (pos < len) {
@@ -298,6 +314,54 @@ fn uid_rasterize_rgba(dl: int, px_buf: int, cw: int, ch: int) -> int {
                 }
             }
             pos += 11; executed += 1;
+        } else if (op == UID_LINE && pos + 15 <= len) {
+            let x0: int = uid_rd_i16(base + pos + 1);
+            let y0: int = uid_rd_i16(base + pos + 3);
+            let x1: int = uid_rd_i16(base + pos + 5);
+            let y1: int = uid_rd_i16(base + pos + 7);
+            let th: int = uid_rd_u16(base + pos + 9);
+            let col: int = uid_rd_u32(base + pos + 11);
+            let hr: int = (th > 1) ? (th >> 1) : 0;
+            let bx0: int = ui_max(ui_min(x0, x1) - hr, cx0);
+            let by0: int = ui_max(ui_min(y0, y1) - hr, cy0);
+            let bx1: int = ui_min(ui_max(x0, x1) + hr + 1, cx1);
+            let by1: int = ui_min(ui_max(y0, y1) + hr + 1, cy1);
+            if (th <= 1) {
+                let dx: int = (x1 >= x0) ? (x1 - x0) : (x0 - x1);
+                let dy: int = (y1 >= y0) ? (y1 - y0) : (y0 - y1);
+                let sx: int = (x0 < x1) ? 1 : -1;
+                let sy: int = (y0 < y1) ? 1 : -1;
+                let err: int = dx - dy;
+                let cx: int = x0; let cy: int = y0;
+                let steps: int = dx + dy + 2;
+                while (steps > 0) {
+                    if (cx >= cx0 && cx < cx1 && cy >= cy0 && cy < cy1) {
+                        uid_blend_px(px_buf, cw, cx, cy, col);
+                    }
+                    if (cx == x1 && cy == y1) { break; }
+                    let e2: int = err * 2;
+                    if (e2 > (0 - dy)) { err -= dy; cx += sx; }
+                    if (e2 < dx) { err += dx; cy += sy; }
+                    steps -= 1;
+                }
+            } else {
+                let segx: float = (x1 - x0) * 1.0;
+                let segy: float = (y1 - y0) * 1.0;
+                let len2: float = segx * segx + segy * segy;
+                let rad2: float = (th * 0.5) * (th * 0.5);
+                for (let py: int = by0; py < by1; py += 1) {
+                    let fdy: float = (py - y0) * 1.0;
+                    for (let px: int = bx0; px < bx1; px += 1) {
+                        let fdx: float = (px - x0) * 1.0;
+                        let t: float = (len2 > 0.0) ? ((fdx * segx + fdy * segy) / len2) : 0.0;
+                        if (t < 0.0) { t = 0.0; } else if (t > 1.0) { t = 1.0; }
+                        let rx: float = fdx - segx * t;
+                        let ry: float = fdy - segy * t;
+                        if (rx * rx + ry * ry <= rad2) { uid_blend_px(px_buf, cw, px, py, col); }
+                    }
+                }
+            }
+            pos += 15; executed += 1;
         } else if (op == UID_GRAD_V && pos + 17 <= len) {
             let x: int = uid_rd_i16(base + pos + 1);
             let y: int = uid_rd_i16(base + pos + 3);
@@ -317,17 +381,28 @@ fn uid_rasterize_rgba(dl: int, px_buf: int, cw: int, ch: int) -> int {
             }
             pos += 17; executed += 1;
         } else if (op == UID_CLIP_PUSH && pos + 9 <= len) {
+            if (csp < 16) {
+                clip_x0[csp] = cx0; clip_y0[csp] = cy0;
+                clip_x1[csp] = cx1; clip_y1[csp] = cy1;
+                csp += 1;
+            }
             let x: int = uid_rd_i16(base + pos + 1);
             let y: int = uid_rd_i16(base + pos + 3);
             let w: int = uid_rd_i16(base + pos + 5);
             let h: int = uid_rd_i16(base + pos + 7);
-            cx0 = ui_clamp(x, 0, cw);
-            cy0 = ui_clamp(y, 0, ch);
-            cx1 = ui_clamp(x + w, cx0, cw);
-            cy1 = ui_clamp(y + h, cy0, ch);
+            cx0 = ui_clamp(x, cx0, cx1);
+            cy0 = ui_clamp(y, cy0, cy1);
+            cx1 = ui_clamp(x + w, cx0, cx1);
+            cy1 = ui_clamp(y + h, cy0, cy1);
             pos += 9; executed += 1;
         } else if (op == UID_CLIP_POP) {
-            cx0 = 0; cy0 = 0; cx1 = cw; cy1 = ch;
+            if (csp > 0) {
+                csp -= 1;
+                cx0 = clip_x0[csp]; cy0 = clip_y0[csp];
+                cx1 = clip_x1[csp]; cy1 = clip_y1[csp];
+            } else {
+                cx0 = 0; cy0 = 0; cx1 = cw; cy1 = ch;
+            }
             pos += 1; executed += 1;
         } else if (op == UID_TEXT && pos + 13 <= len) {
             let slen: int = uid_rd_u16(base + pos + 11);

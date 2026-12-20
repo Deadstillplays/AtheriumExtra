@@ -1,0 +1,373 @@
+// wire_fmt.athlib — Pure-Atherium Binary Wire Codecs: Protobuf, MessagePack & CBOR (RFC 8949)
+// Cursor-driven (`pos_ptr` int[1]) zero-allocation encoder/decoder with strict bounds checks.
+// Zero libc, 5-engine bit-exact, --Werror --warn-shifts clean.
+
+// ==================== Protobuf Wire Format ====================
+
+fn pb_write_varint(buf: int, cap: int, pos_ptr: int, val: int) -> int {
+    if (buf == 0 || pos_ptr == 0 || cap < 0) { return -1; }
+    let pos: int = load64(pos_ptr);
+    if (pos < 0 || pos > cap) { return -1; }
+    let u: int = val;
+    while (1) {
+        if (pos >= cap) { return -1; }
+        let lo: int = u & 0x7F;
+        u = u >>> 7;
+        if (u == 0) {
+            store8(buf + pos, lo);
+            store64(pos_ptr, pos + 1);
+            return 0;
+        }
+        store8(buf + pos, lo | 0x80);
+        pos += 1;
+    }
+    return 0;
+}
+
+fn pb_write_tag(buf: int, cap: int, pos_ptr: int, field_num: int, wire_type: int) -> int {
+    if (field_num <= 0 || wire_type < 0 || wire_type > 5) { return -1; }
+    return pb_write_varint(buf, cap, pos_ptr, (field_num << 3) | wire_type);
+}
+
+fn pb_write_bytes(buf: int, cap: int, pos_ptr: int, data: int, data_len: int) -> int {
+    if (data_len < 0 || (data_len > 0 && data == 0)) { return -1; }
+    if (pb_write_varint(buf, cap, pos_ptr, data_len) != 0) { return -1; }
+    let pos: int = load64(pos_ptr);
+    if (pos + data_len > cap) { return -1; }
+    for (let i: int = 0; i < data_len; i += 1) {
+        store8(buf + pos + i, load8(data + i) & 255);
+    }
+    store64(pos_ptr, pos + data_len);
+    return 0;
+}
+
+fn pb_write_fixed64(buf: int, cap: int, pos_ptr: int, val: int) -> int {
+    if (buf == 0 || pos_ptr == 0) { return -1; }
+    let pos: int = load64(pos_ptr);
+    if (pos < 0 || pos + 8 > cap) { return -1; }
+    for (let i: int = 0; i < 8; i += 1) {
+        store8(buf + pos + i, (val >>> (i * 8)) & 255);
+    }
+    store64(pos_ptr, pos + 8);
+    return 0;
+}
+
+fn pb_read_varint(buf: int, len: int, pos_ptr: int, out_val_ptr: int) -> int {
+    if (buf == 0 || pos_ptr == 0 || len < 0) { return -1; }
+    let pos: int = load64(pos_ptr);
+    if (pos < 0 || pos >= len) { return -1; }
+    let res: int = 0;
+    let shift: int = 0;
+    for (let i: int = 0; i < 10; i += 1) {
+        if (pos >= len) { return -1; }
+        let b: int = load8(buf + pos) & 255;
+        pos += 1;
+        if (i == 9 && b > 1) { return -1; } // overflow > 64 bits
+        res = res | ((b & 0x7F) << shift);
+        if ((b & 0x80) == 0) {
+            store64(pos_ptr, pos);
+            if (out_val_ptr != 0) { store64(out_val_ptr, res); }
+            return 0;
+        }
+        shift += 7;
+    }
+    return -1;
+}
+
+fn pb_read_tag(buf: int, len: int, pos_ptr: int, out_field_ptr: int, out_wt_ptr: int) -> int {
+    let raw_box: int[1];
+    if (pb_read_varint(buf, len, pos_ptr, raw_box) != 0) { return -1; }
+    let tag: int = raw_box[0];
+    let wt: int = tag & 7;
+    let fn_num: int = tag >>> 3;
+    if (fn_num <= 0) { return -1; }
+    if (out_field_ptr != 0) { store64(out_field_ptr, fn_num); }
+    if (out_wt_ptr != 0) { store64(out_wt_ptr, wt); }
+    return 0;
+}
+
+fn pb_skip_field(buf: int, len: int, pos_ptr: int, wire_type: int) -> int {
+    if (buf == 0 || pos_ptr == 0) { return -1; }
+    if (wire_type == 0) { return pb_read_varint(buf, len, pos_ptr, 0); }
+    if (wire_type == 1) {
+        let pos: int = load64(pos_ptr);
+        if (pos < 0 || pos + 8 > len) { return -1; }
+        store64(pos_ptr, pos + 8);
+        return 0;
+    }
+    if (wire_type == 2) {
+        let lbox: int[1];
+        if (pb_read_varint(buf, len, pos_ptr, lbox) != 0) { return -1; }
+        let l: int = lbox[0];
+        let pos: int = load64(pos_ptr);
+        if (l < 0 || pos + l > len || pos + l < pos) { return -1; }
+        store64(pos_ptr, pos + l);
+        return 0;
+    }
+    if (wire_type == 5) {
+        let pos: int = load64(pos_ptr);
+        if (pos < 0 || pos + 4 > len) { return -1; }
+        store64(pos_ptr, pos + 4);
+        return 0;
+    }
+    return -1;
+}
+
+// ==================== MessagePack ====================
+
+fn _wf_put_u8(buf: int, cap: int, pos_ptr: int, b: int) -> int {
+    let pos: int = load64(pos_ptr);
+    if (pos < 0 || pos >= cap) { return -1; }
+    store8(buf + pos, b & 255);
+    store64(pos_ptr, pos + 1);
+    return 0;
+}
+
+fn _wf_put_be(buf: int, cap: int, pos_ptr: int, v: int, nbytes: int) -> int {
+    let pos: int = load64(pos_ptr);
+    if (pos < 0 || pos + nbytes > cap) { return -1; }
+    for (let i: int = 0; i < nbytes; i += 1) {
+        let sh: int = (nbytes - 1 - i) * 8;
+        store8(buf + pos + i, (v >>> sh) & 255);
+    }
+    store64(pos_ptr, pos + nbytes);
+    return 0;
+}
+
+fn _wf_get_be(buf: int, len: int, pos_ptr: int, nbytes: int) -> int {
+    let pos: int = load64(pos_ptr);
+    if (pos < 0 || pos + nbytes > len) { return -1; }
+    let v: int = 0;
+    for (let i: int = 0; i < nbytes; i += 1) {
+        v = (v << 8) | (load8(buf + pos + i) & 255);
+    }
+    store64(pos_ptr, pos + nbytes);
+    return v;
+}
+
+fn mp_write_int(buf: int, cap: int, pos_ptr: int, val: int) -> int {
+    if (buf == 0 || pos_ptr == 0) { return -1; }
+    if (val >= 0 && val <= 127) { return _wf_put_u8(buf, cap, pos_ptr, val); }
+    if (val >= -32 && val < 0) { return _wf_put_u8(buf, cap, pos_ptr, val & 0xFF); }
+    if (val >= 0 && val <= 0xFF) {
+        if (_wf_put_u8(buf, cap, pos_ptr, 0xCC) != 0) { return -1; }
+        return _wf_put_u8(buf, cap, pos_ptr, val);
+    }
+    if (val >= 0 && val <= 0xFFFF) {
+        if (_wf_put_u8(buf, cap, pos_ptr, 0xCD) != 0) { return -1; }
+        return _wf_put_be(buf, cap, pos_ptr, val, 2);
+    }
+    if (val >= 0 && val <= 0xFFFFFFFF) {
+        if (_wf_put_u8(buf, cap, pos_ptr, 0xCE) != 0) { return -1; }
+        return _wf_put_be(buf, cap, pos_ptr, val, 4);
+    }
+    if (val >= -128 && val <= 127) {
+        if (_wf_put_u8(buf, cap, pos_ptr, 0xD0) != 0) { return -1; }
+        return _wf_put_u8(buf, cap, pos_ptr, val & 0xFF);
+    }
+    if (val >= -32768 && val <= 32767) {
+        if (_wf_put_u8(buf, cap, pos_ptr, 0xD1) != 0) { return -1; }
+        return _wf_put_be(buf, cap, pos_ptr, val, 2);
+    }
+    if (val >= -2147483648 && val <= 2147483647) {
+        if (_wf_put_u8(buf, cap, pos_ptr, 0xD2) != 0) { return -1; }
+        return _wf_put_be(buf, cap, pos_ptr, val, 4);
+    }
+    if (_wf_put_u8(buf, cap, pos_ptr, 0xD3) != 0) { return -1; }
+    return _wf_put_be(buf, cap, pos_ptr, val, 8);
+}
+
+fn mp_write_str(buf: int, cap: int, pos_ptr: int, s: int, slen: int) -> int {
+    if (buf == 0 || pos_ptr == 0 || slen < 0 || (slen > 0 && s == 0)) { return -1; }
+    if (slen <= 31) {
+        if (_wf_put_u8(buf, cap, pos_ptr, 0xA0 | slen) != 0) { return -1; }
+    } else if (slen <= 0xFF) {
+        if (_wf_put_u8(buf, cap, pos_ptr, 0xD9) != 0) { return -1; }
+        if (_wf_put_u8(buf, cap, pos_ptr, slen) != 0) { return -1; }
+    } else if (slen <= 0xFFFF) {
+        if (_wf_put_u8(buf, cap, pos_ptr, 0xDA) != 0) { return -1; }
+        if (_wf_put_be(buf, cap, pos_ptr, slen, 2) != 0) { return -1; }
+    } else {
+        if (_wf_put_u8(buf, cap, pos_ptr, 0xDB) != 0) { return -1; }
+        if (_wf_put_be(buf, cap, pos_ptr, slen, 4) != 0) { return -1; }
+    }
+    let pos: int = load64(pos_ptr);
+    if (pos + slen > cap) { return -1; }
+    for (let i: int = 0; i < slen; i += 1) { store8(buf + pos + i, load8(s + i) & 255); }
+    store64(pos_ptr, pos + slen);
+    return 0;
+}
+
+fn mp_write_array_hdr(buf: int, cap: int, pos_ptr: int, count: int) -> int {
+    if (buf == 0 || pos_ptr == 0 || count < 0) { return -1; }
+    if (count <= 15) { return _wf_put_u8(buf, cap, pos_ptr, 0x90 | count); }
+    if (count <= 0xFFFF) {
+        if (_wf_put_u8(buf, cap, pos_ptr, 0xDC) != 0) { return -1; }
+        return _wf_put_be(buf, cap, pos_ptr, count, 2);
+    }
+    if (_wf_put_u8(buf, cap, pos_ptr, 0xDD) != 0) { return -1; }
+    return _wf_put_be(buf, cap, pos_ptr, count, 4);
+}
+
+fn mp_write_map_hdr(buf: int, cap: int, pos_ptr: int, pairs: int) -> int {
+    if (buf == 0 || pos_ptr == 0 || pairs < 0) { return -1; }
+    if (pairs <= 15) { return _wf_put_u8(buf, cap, pos_ptr, 0x80 | pairs); }
+    if (pairs <= 0xFFFF) {
+        if (_wf_put_u8(buf, cap, pos_ptr, 0xDE) != 0) { return -1; }
+        return _wf_put_be(buf, cap, pos_ptr, pairs, 2);
+    }
+    if (_wf_put_u8(buf, cap, pos_ptr, 0xDF) != 0) { return -1; }
+    return _wf_put_be(buf, cap, pos_ptr, pairs, 4);
+}
+
+fn mp_read_tag(buf: int, len: int, pos_ptr: int) -> int {
+    if (buf == 0 || pos_ptr == 0) { return -1; }
+    let pos: int = load64(pos_ptr);
+    if (pos < 0 || pos >= len) { return -1; }
+    return load8(buf + pos) & 255;
+}
+
+fn mp_read_int(buf: int, len: int, pos_ptr: int, out_val_ptr: int) -> int {
+    if (buf == 0 || pos_ptr == 0) { return -1; }
+    let pos: int = load64(pos_ptr);
+    if (pos < 0 || pos >= len) { return -1; }
+    let tag: int = load8(buf + pos) & 255;
+    store64(pos_ptr, pos + 1);
+    let val: int = 0;
+    if (tag <= 0x7F) { val = tag; }
+    else if (tag >= 0xE0) { val = tag - 256; }
+    else if (tag == 0xCC) {
+        let pos2: int = load64(pos_ptr);
+        if (pos2 >= len) { return -1; }
+        val = load8(buf + pos2) & 255;
+        store64(pos_ptr, pos2 + 1);
+    } else if (tag == 0xCD) {
+        let r: int = _wf_get_be(buf, len, pos_ptr, 2);
+        if (r < 0) { return -1; }
+        val = r;
+    } else if (tag == 0xCE) {
+        let r: int = _wf_get_be(buf, len, pos_ptr, 4);
+        if (r < 0) { return -1; }
+        val = r;
+    } else if (tag == 0xD0) {
+        let pos2: int = load64(pos_ptr);
+        if (pos2 >= len) { return -1; }
+        let b: int = load8(buf + pos2) & 255;
+        val = (b >= 128) ? (b - 256) : b;
+        store64(pos_ptr, pos2 + 1);
+    } else if (tag == 0xD1) {
+        let pos2: int = load64(pos_ptr);
+        if (pos2 + 2 > len) { return -1; }
+        let r: int = _wf_get_be(buf, len, pos_ptr, 2);
+        val = (r >= 32768) ? (r - 65536) : r;
+    } else if (tag == 0xD2) {
+        let pos2: int = load64(pos_ptr);
+        if (pos2 + 4 > len) { return -1; }
+        let r: int = _wf_get_be(buf, len, pos_ptr, 4);
+        val = (r >= 0x80000000) ? (r - 0x100000000) : r;
+    } else if (tag == 0xD3 || tag == 0xCF) {
+        let pos2: int = load64(pos_ptr);
+        if (pos2 + 8 > len) { return -1; }
+        let v: int = 0;
+        for (let i: int = 0; i < 8; i += 1) { v = (v << 8) | (load8(buf + pos2 + i) & 255); }
+        store64(pos_ptr, pos2 + 8);
+        val = v;
+    } else {
+        return -1;
+    }
+    if (out_val_ptr != 0) { store64(out_val_ptr, val); }
+    return 0;
+}
+
+// ==================== CBOR (RFC 8949) ====================
+
+fn _wf_cbor_hdr(buf: int, cap: int, pos_ptr: int, major: int, val: int) -> int {
+    if (buf == 0 || pos_ptr == 0 || major < 0 || major > 7 || val < 0) { return -1; }
+    let mt: int = (major & 7) << 5;
+    if (val < 24) { return _wf_put_u8(buf, cap, pos_ptr, mt | val); }
+    if (val <= 0xFF) {
+        if (_wf_put_u8(buf, cap, pos_ptr, mt | 24) != 0) { return -1; }
+        return _wf_put_u8(buf, cap, pos_ptr, val);
+    }
+    if (val <= 0xFFFF) {
+        if (_wf_put_u8(buf, cap, pos_ptr, mt | 25) != 0) { return -1; }
+        return _wf_put_be(buf, cap, pos_ptr, val, 2);
+    }
+    if (val <= 0xFFFFFFFF) {
+        if (_wf_put_u8(buf, cap, pos_ptr, mt | 26) != 0) { return -1; }
+        return _wf_put_be(buf, cap, pos_ptr, val, 4);
+    }
+    if (_wf_put_u8(buf, cap, pos_ptr, mt | 27) != 0) { return -1; }
+    return _wf_put_be(buf, cap, pos_ptr, val, 8);
+}
+
+fn cbor_write_uint(buf: int, cap: int, pos_ptr: int, val: int) -> int {
+    return _wf_cbor_hdr(buf, cap, pos_ptr, 0, val);
+}
+
+// Encodes negative integer `neg_val < 0` using CBOR major type 1 (`-1 - n`).
+fn cbor_write_negint(buf: int, cap: int, pos_ptr: int, neg_val: int) -> int {
+    if (neg_val >= 0) { return -1; }
+    return _wf_cbor_hdr(buf, cap, pos_ptr, 1, -1 - neg_val);
+}
+
+fn cbor_write_bytes(buf: int, cap: int, pos_ptr: int, data: int, data_len: int) -> int {
+    if (data_len < 0 || (data_len > 0 && data == 0)) { return -1; }
+    if (_wf_cbor_hdr(buf, cap, pos_ptr, 2, data_len) != 0) { return -1; }
+    let pos: int = load64(pos_ptr);
+    if (pos + data_len > cap) { return -1; }
+    for (let i: int = 0; i < data_len; i += 1) { store8(buf + pos + i, load8(data + i) & 255); }
+    store64(pos_ptr, pos + data_len);
+    return 0;
+}
+
+fn cbor_write_text(buf: int, cap: int, pos_ptr: int, s: int, slen: int) -> int {
+    if (slen < 0 || (slen > 0 && s == 0)) { return -1; }
+    if (_wf_cbor_hdr(buf, cap, pos_ptr, 3, slen) != 0) { return -1; }
+    let pos: int = load64(pos_ptr);
+    if (pos + slen > cap) { return -1; }
+    for (let i: int = 0; i < slen; i += 1) { store8(buf + pos + i, load8(s + i) & 255); }
+    store64(pos_ptr, pos + slen);
+    return 0;
+}
+
+fn cbor_write_array_hdr(buf: int, cap: int, pos_ptr: int, count: int) -> int {
+    return _wf_cbor_hdr(buf, cap, pos_ptr, 4, count);
+}
+
+// Read CBOR initial header. Rejects reserved additional-info (28..31) & truncated payloads.
+fn cbor_read_hdr(buf: int, len: int, pos_ptr: int, out_major_ptr: int, out_val_ptr: int) -> int {
+    if (buf == 0 || pos_ptr == 0) { return -1; }
+    let pos: int = load64(pos_ptr);
+    if (pos < 0 || pos >= len) { return -1; }
+    let ib: int = load8(buf + pos) & 255;
+    store64(pos_ptr, pos + 1);
+    let major: int = (ib >>> 5) & 7;
+    let ai: int = ib & 31;
+    let val: int = 0;
+    if (ai < 24) { val = ai; }
+    else if (ai == 24) {
+        let p2: int = load64(pos_ptr);
+        if (p2 >= len) { return -1; }
+        val = load8(buf + p2) & 255;
+        store64(pos_ptr, p2 + 1);
+    } else if (ai == 25) {
+        let r: int = _wf_get_be(buf, len, pos_ptr, 2);
+        if (r < 0) { return -1; }
+        val = r;
+    } else if (ai == 26) {
+        let r: int = _wf_get_be(buf, len, pos_ptr, 4);
+        if (r < 0) { return -1; }
+        val = r;
+    } else if (ai == 27) {
+        let p2: int = load64(pos_ptr);
+        if (p2 + 8 > len) { return -1; }
+        for (let i: int = 0; i < 8; i += 1) { val = (val << 8) | (load8(buf + p2 + i) & 255); }
+        store64(pos_ptr, p2 + 8);
+    } else {
+        return -1; // indefinite (31) or reserved (28..30)
+    }
+    if (out_major_ptr != 0) { store64(out_major_ptr, major); }
+    if (out_val_ptr != 0) { store64(out_val_ptr, val); }
+    return 0;
+}

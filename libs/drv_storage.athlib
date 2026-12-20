@@ -183,9 +183,10 @@ fn gpt_parse_header(hdr_buf: int, buf_len: int, out_hdr: *GptHeader) -> int {
 }
 
 fn gpt_verify_entries_crc(hdr: *GptHeader, entries_buf: int, entries_buf_len: int) -> int {
-    if hdr == 0 || entries_buf == 0 { return BLK_ERR_ARGS; }
+    if hdr == 0 || entries_buf == 0 || entries_buf_len < 0 { return BLK_ERR_ARGS; }
+    if hdr.num_part_entries <= 0 || hdr.part_entry_size <= 0 { return BLK_ERR_RANGE; }
+    if hdr.num_part_entries > entries_buf_len / hdr.part_entry_size { return BLK_ERR_RANGE; }
     let need = hdr.num_part_entries * hdr.part_entry_size;
-    if need < 0 || need > entries_buf_len { return BLK_ERR_RANGE; }
     let crc = _stor_crc32(entries_buf, need);
     return (crc == hdr.part_array_crc32) ? 0 : BLK_ERR_CRC;
 }
@@ -193,7 +194,8 @@ fn gpt_verify_entries_crc(hdr: *GptHeader, entries_buf: int, entries_buf_len: in
 // Read GPT partition entry `idx`. Writes +0 first_lba, +8 last_lba, +16 attrs, +24 empty_flag (1 if type_guid==0).
 fn gpt_read_entry(hdr: *GptHeader, entries_buf: int, entries_buf_len: int, idx: int, out_info: int) -> int {
     if hdr == 0 || entries_buf == 0 || out_info == 0 { return BLK_ERR_ARGS; }
-    if idx < 0 || idx >= hdr.num_part_entries || hdr.part_entry_size < 56 { return BLK_ERR_RANGE; }
+    if idx < 0 || idx >= hdr.num_part_entries || hdr.part_entry_size < 56 || entries_buf_len < 56 { return BLK_ERR_RANGE; }
+    if hdr.part_entry_size > entries_buf_len || idx > (entries_buf_len - 56) / hdr.part_entry_size { return BLK_ERR_RANGE; }
     let off = idx * hdr.part_entry_size;
     if off > entries_buf_len - 56 { return BLK_ERR_RANGE; }
     let ep = entries_buf + off;
@@ -240,14 +242,15 @@ fn fat32_parse_bpb(sec0: int, len: int, vol: *Fat32Vol) -> int {
 }
 
 fn fat32_cluster_to_lba(vol: *Fat32Vol, clus: int) -> int {
-    if vol == 0 || clus < 2 { return -1; }
+    if vol == 0 || clus < 2 || vol.sec_per_clus <= 0 { return -1; }
     return vol.data_start_lba + (clus - 2) * vol.sec_per_clus;
 }
 
 // Read next FAT32 cluster from loaded FAT table buffer (`fat_buf` covering byte offset `clus*4`).
 // Returns next cluster (2..0x0FFFFFEF), 0x0FFFFFFF for EOC, or <0 on error.
 fn fat32_next_cluster(fat_buf: int, fat_buf_len: int, clus: int) -> int {
-    if fat_buf == 0 || clus < 2 { return -1; }
+    if fat_buf == 0 || clus < 2 || fat_buf_len < 4 { return -1; }
+    if clus > (fat_buf_len - 4) / 4 { return -1; }
     let off = clus * 4;
     if off < 0 || fat_buf_len < 4 || off > fat_buf_len - 4 { return -1; }
     let val = load32(fat_buf + off) & 0x0FFFFFFF;

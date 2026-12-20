@@ -138,9 +138,11 @@ fn pe_rva_to_off(buf: int, len: int, rva: int) -> int {
         if (pe_sec_info(buf, len, i, info) != 0) { break; }
         let va: int = info[1];
         let span: int = (info[0] > info[2]) ? info[0] : info[2];
-        if (rva >= va && rva < va + span) {
+        if (rva >= va && span >= 0 && (rva - va) < span) {
             let delta: int = rva - va;
-            if (delta < info[2]) { return info[3] + delta; }
+            if (delta < info[2] && info[3] >= 0 && info[3] < len && delta < len - info[3]) {
+                return info[3] + delta;
+            }
             return -1;
         }
     }
@@ -461,7 +463,7 @@ fn pe64_build_exe_ex(out: int, out_cap: int, image_base: int, subsystem: int,
     let has_r: int = (rdata != 0 && rdata_len > 0) ? 1 : 0;
     let has_w: int = (data != 0 && data_len > 0) ? 1 : 0;
     let nsec: int = 2 + has_r + has_w;
-    let hdr_raw: int = 0x200;
+    let hdr_raw: int = (328 + nsec * 40 + 511) & (-512);
     let idata_raw_off: int = hdr_raw;
     let idata_raw_sz: int  = 0x200;
     let text_raw_sz: int   = (code_len + 511) & (-512);
@@ -559,6 +561,170 @@ fn pe64_build_exe_ex(out: int, out_cap: int, image_base: int, subsystem: int,
     _pe_w_str(id + 0x82, "ExitProcess");
     _pe_w_str(id + 0x92, "GetStdHandle");
     _pe_w_str(id + 0xA2, "WriteFile");
+    _pe_w32(opt + 64, pe_checksum(out, total));
+    return total;
+}
+
+// Build a Win64 GUI + High-Entropy ASLR PE32+ executable with multi-DLL imports (KERNEL32 + USER32),
+// `.rsrc` RT_MANIFEST (when manifest_len > 0), `.reloc` DIR64 base relocations, and valid PE checksum.
+fn pe64_build_gui_aslr_exe(out: int, out_cap: int,
+                           code: int, code_len: int,
+                           rdata: int, rdata_len: int,
+                           manifest_xml: int, manifest_len: int,
+                           reloc_rvas: int, reloc_cnt: int) -> int {
+    if (out <= 0 || code <= 0 || code_len <= 0) { return -1; }
+    let has_ro: int   = (rdata != 0 && rdata_len > 0) ? 1 : 0;
+    let has_rsrc: int = (manifest_xml != 0 && manifest_len > 0) ? 1 : 0;
+    let nsec: int = 3 + has_ro + has_rsrc; // .idata, .text, [.rdata], [.rsrc], .reloc
+    let hdr_raw: int = (328 + nsec * 40 + 511) & (-512);
+
+    let idata_raw_off: int = hdr_raw;
+    let idata_rva: int     = 0x1000;
+    let idata_raw_sz: int  = 0x200;
+
+    let text_raw_off: int  = idata_raw_off + idata_raw_sz;
+    let text_rva: int      = 0x2000;
+    let text_raw_sz: int   = (code_len + 511) & (-512);
+    let next_raw: int      = text_raw_off + text_raw_sz;
+    let next_rva: int      = text_rva + ((code_len + 4095) & (-4096));
+
+    let rdata_rva: int = next_rva; let rdata_off: int = next_raw; let rdata_rsz: int = 0;
+    if (has_ro != 0) {
+        rdata_rsz = (rdata_len + 511) & (-512);
+        next_raw += rdata_rsz;
+        next_rva += (rdata_len + 4095) & (-4096);
+    }
+
+    let rsrc_rva: int = 0; let rsrc_off: int = 0; let rsrc_vsz: int = 0; let rsrc_rsz: int = 0;
+    if (has_rsrc != 0) {
+        rsrc_rva = next_rva; rsrc_off = next_raw;
+        rsrc_vsz = 88 + manifest_len;
+        rsrc_rsz = (rsrc_vsz + 511) & (-512);
+        next_raw += rsrc_rsz;
+        next_rva += (rsrc_vsz + 4095) & (-4096);
+    }
+
+    // Build .reloc: 12B per entry (simplified per-entry block) or 1 NOP block when reloc_cnt == 0
+    let n_rel_blks: int = (reloc_rvas != 0 && reloc_cnt > 0) ? reloc_cnt : 1;
+    let reloc_rva: int = next_rva; let reloc_off: int = next_raw;
+    let reloc_vsz: int = n_rel_blks * 12;
+    let reloc_rsz: int = (reloc_vsz + 511) & (-512);
+    next_raw += reloc_rsz;
+    next_rva += (reloc_vsz + 4095) & (-4096);
+
+    let total: int = next_raw;
+    if (total > out_cap) { return -1; }
+    mem_fill(out, total, 0);
+
+    let img_base: int = 0x140000000;
+    _pe_w16(out + 0, PE_DOS_MAGIC);
+    _pe_w32(out + 0x3C, 0x40);
+    let pe: int = out + 0x40;
+    _pe_w32(pe + 0, PE_NT_SIG);
+    _pe_w16(pe + 4, PE_MACHINE_AMD64);
+    _pe_w16(pe + 6, nsec);
+    _pe_w16(pe + 20, 240);
+    _pe_w16(pe + 22, 0x0022); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE (relocatable)
+
+    let opt: int = pe + 24;
+    _pe_w16(opt + 0, PE_OPT_MAGIC_64);
+    store8(opt + 2, 14);
+    _pe_w32(opt + 4, text_raw_sz);
+    _pe_w32(opt + 8, idata_raw_sz + rdata_rsz + rsrc_rsz + reloc_rsz);
+    _pe_w32(opt + 16, text_rva);
+    _pe_w32(opt + 20, text_rva);
+    _pe_w64(opt + 24, img_base);
+    _pe_w32(opt + 32, 0x1000);
+    _pe_w32(opt + 36, 0x200);
+    _pe_w16(opt + 40, 6); _pe_w16(opt + 48, 6);
+    _pe_w32(opt + 56, next_rva);
+    _pe_w32(opt + 60, hdr_raw);
+    _pe_w16(opt + 68, PE_SUBSYSTEM_GUI);
+    _pe_w16(opt + 70, 0x8160); // TERMINAL_SERVER_AWARE | NX_COMPAT | DYNAMIC_BASE | HIGH_ENTROPY_VA
+    _pe_w64(opt + 72, 0x100000); _pe_w64(opt + 80, 0x10000);
+    _pe_w64(opt + 88, 0x100000); _pe_w64(opt + 96, 0x10000);
+    _pe_w32(opt + 108, 16);
+    _pe_w32(opt + 112 + 1 * 8 + 0,  idata_rva + 0x60); _pe_w32(opt + 112 + 1 * 8 + 4, 60);  // IMPORT (2 DLLs + term)
+    if (has_rsrc != 0) {
+        _pe_w32(opt + 112 + 2 * 8 + 0, rsrc_rva); _pe_w32(opt + 112 + 2 * 8 + 4, rsrc_vsz); // RESOURCE
+    }
+    _pe_w32(opt + 112 + 5 * 8 + 0, reloc_rva); _pe_w32(opt + 112 + 5 * 8 + 4, reloc_vsz);   // BASERELOC
+    _pe_w32(opt + 112 + 12 * 8 + 0, idata_rva); _pe_w32(opt + 112 + 12 * 8 + 4, 48);         // IAT
+
+    let sh: int = opt + 240;
+    _pe_w_str(sh, ".idata");
+    _pe_w32(sh + 8, 0x200); _pe_w32(sh + 12, idata_rva);
+    _pe_w32(sh + 16, idata_raw_sz); _pe_w32(sh + 20, idata_raw_off); _pe_w32(sh + 36, 0xC0000040);
+    sh += 40;
+
+    _pe_w_str(sh, ".text");
+    _pe_w32(sh + 8, code_len); _pe_w32(sh + 12, text_rva);
+    _pe_w32(sh + 16, text_raw_sz); _pe_w32(sh + 20, text_raw_off); _pe_w32(sh + 36, 0x60000020);
+    mem_copy(out + text_raw_off, code, code_len);
+    sh += 40;
+
+    if (has_ro != 0) {
+        _pe_w_str(sh, ".rdata");
+        _pe_w32(sh + 8, rdata_len); _pe_w32(sh + 12, rdata_rva);
+        _pe_w32(sh + 16, rdata_rsz); _pe_w32(sh + 20, rdata_off); _pe_w32(sh + 36, 0x40000040);
+        mem_copy(out + rdata_off, rdata, rdata_len);
+        sh += 40;
+    }
+
+    if (has_rsrc != 0) {
+        _pe_w_str(sh, ".rsrc");
+        _pe_w32(sh + 8, rsrc_vsz); _pe_w32(sh + 12, rsrc_rva);
+        _pe_w32(sh + 16, rsrc_rsz); _pe_w32(sh + 20, rsrc_off); _pe_w32(sh + 36, 0x40000040);
+        sh += 40;
+        let rs: int = out + rsrc_off;
+        // Root dir -> RT_MANIFEST (24) -> ID 1 -> Lang 0x0409 -> DataEntry
+        _pe_w16(rs + 14, 1); _pe_w32(rs + 16, 24); _pe_w32(rs + 20, 0x80000018);
+        _pe_w16(rs + 24 + 14, 1); _pe_w32(rs + 24 + 16, 1); _pe_w32(rs + 24 + 20, 0x80000030);
+        _pe_w16(rs + 48 + 14, 1); _pe_w32(rs + 48 + 16, 0x0409); _pe_w32(rs + 48 + 20, 72);
+        _pe_w32(rs + 72 + 0, rsrc_rva + 88); _pe_w32(rs + 72 + 4, manifest_len); _pe_w32(rs + 72 + 8, 65001);
+        mem_copy(rs + 88, manifest_xml, manifest_len);
+    }
+
+    _pe_w_str(sh, ".reloc");
+    _pe_w32(sh + 8, reloc_vsz); _pe_w32(sh + 12, reloc_rva);
+    _pe_w32(sh + 16, reloc_rsz); _pe_w32(sh + 20, reloc_off); _pe_w32(sh + 36, 0x42000040);
+    let rp: int = out + reloc_off;
+    if (reloc_rvas != 0 && reloc_cnt > 0) {
+        for (let i: int = 0; i < reloc_cnt; i += 1) {
+            let rv: int = load64(reloc_rvas + i * 8);
+            _pe_w32(rp + 0, rv & (-4096));
+            _pe_w32(rp + 4, 12);
+            _pe_w16(rp + 8, 0xA000 | (rv & 4095)); // IMAGE_REL_BASED_DIR64
+            _pe_w16(rp + 10, 0);
+            rp += 12;
+        }
+    } else {
+        _pe_w32(rp + 0, text_rva); _pe_w32(rp + 4, 12); _pe_w16(rp + 8, 0); _pe_w16(rp + 10, 0);
+    }
+
+    // Populate multi-DLL .idata:
+    //   [0x00..0x2F] IAT: KERNEL32(0x00,0x08,0), USER32(0x18,0x20,0)
+    //   [0x30..0x5F] ILT mirror
+    //   [0x60..0x9B] Import Descriptors (KERNEL32, USER32, NULL)
+    let id: int = out + idata_raw_off;
+    let r_k32: int = idata_rva + 0xA0; let r_u32: int = idata_rva + 0xB0;
+    let r_k0: int = idata_rva + 0xC0;  let r_k1: int = idata_rva + 0xD0;
+    let r_u0: int = idata_rva + 0xE8;  let r_u1: int = idata_rva + 0xF8;
+    _pe_w64(id + 0x00, r_k0); _pe_w64(id + 0x08, r_k1);
+    _pe_w64(id + 0x18, r_u0); _pe_w64(id + 0x20, r_u1);
+    _pe_w64(id + 0x30, r_k0); _pe_w64(id + 0x38, r_k1);
+    _pe_w64(id + 0x48, r_u0); _pe_w64(id + 0x50, r_u1);
+
+    _pe_w32(id + 0x60 + 0, idata_rva + 0x30); _pe_w32(id + 0x60 + 12, r_k32); _pe_w32(id + 0x60 + 16, idata_rva + 0x00);
+    _pe_w32(id + 0x74 + 0, idata_rva + 0x48); _pe_w32(id + 0x74 + 12, r_u32); _pe_w32(id + 0x74 + 16, idata_rva + 0x18);
+
+    _pe_w_str(id + 0xA0, "KERNEL32.dll");
+    _pe_w_str(id + 0xB0, "USER32.dll");
+    _pe_w_str(id + 0xC2, "ExitProcess");
+    _pe_w_str(id + 0xD2, "GetModuleHandleA");
+    _pe_w_str(id + 0xEA, "MessageBoxA");
+    _pe_w_str(id + 0xFA, "LoadCursorA");
+
     _pe_w32(opt + 64, pe_checksum(out, total));
     return total;
 }

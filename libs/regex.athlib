@@ -74,7 +74,10 @@ fn rx_match_class(pat: int, pi: int, cend: int, c: int) -> int {
 fn rx_atom_next(pat: int, plen: int, pi: int) -> int {
     let ch: int = load8(pat + pi);
     if (ch == 92 && pi + 1 < plen) { return pi + 2; }
-    if (ch == 91) { return rx_class_end(pat, plen, pi) + 1; }
+    if (ch == 91) {
+        let ce: int = rx_class_end(pat, plen, pi);
+        return (ce < plen) ? (ce + 1) : (pi + 1);
+    }
     return pi + 1;
 }
 
@@ -83,7 +86,9 @@ fn rx_match_atom(pat: int, plen: int, pi: int, aend: int, c: int) -> int {
     let ch: int = load8(pat + pi);
     if (ch == 46) { return (c != 10) ? 1 : 0; } // '.' matches any non-newline
     if (ch == 92 && pi + 1 < plen) { return rx_match_esc(load8(pat + pi + 1), c); }
-    if (ch == 91) { return rx_match_class(pat, pi, aend - 1, c); }
+    if (ch == 91 && aend > pi + 1 && aend <= plen && load8(pat + aend - 1) == 93) {
+        return rx_match_class(pat, pi, aend - 1, c);
+    }
     return (c == ch) ? 1 : 0;
 }
 
@@ -182,6 +187,7 @@ fn regex_match(pat: int, txt: int) -> int {
 }
 
 fn regex_count(h: int, pat: int, txt: int) -> int {
+    if (h == 0 || pat <= 0 || txt <= 0) { return 0; }
     let box: int = heap_alloc(h, 16);
     if (box == 0) { return 0; }
     let tlen: int = str_len(txt);
@@ -199,10 +205,11 @@ fn regex_count(h: int, pat: int, txt: int) -> int {
 
 // Replace all non-overlapping matches of pat in txt with repl, returning a new StrBuf.
 fn regex_replace_all(h: int, pat: int, txt: int, repl: int) -> int {
+    if (h == 0 || pat <= 0 || txt <= 0 || repl <= 0) { return 0; }
     let sb: int = sb_new(h, str_len(txt) + 32);
     if (sb == 0) { return 0; }
     let box: int = heap_alloc(h, 16);
-    if (box == 0) { return sb; }
+    if (box == 0) { sb_free(h, sb); return 0; }
     let tlen: int = str_len(txt);
     let rlen: int = str_len(repl);
     let pos: int = 0;

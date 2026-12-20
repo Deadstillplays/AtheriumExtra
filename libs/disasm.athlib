@@ -261,7 +261,7 @@ fn _dis_reg64_name(out: int, pos: int, cap: int, r: int) -> int {
 }
 
 fn x64_disasm_one(code: int, max_len: int, base_va: int, out_str: int, cap: int) -> int {
-    if (out_str <= 0 || cap <= 1) { return -1; }
+    if (code <= 0 || max_len <= 0 || out_str <= 0 || cap <= 1) { return -1; }
     let insn: X64Insn;
     let ilen: int = x64_decode_insn(code, max_len, base_va, &insn);
     if (ilen < 0) {
@@ -440,7 +440,7 @@ fn x64_patch_jmp_abs14(buf: int, dst_addr: int) -> int {
 // fixing up RIP-relative disp32 operands and rel32 E8/E9 branches, then appending a 14-byte abs jump back to `src_va + stolen`.
 fn x64_build_trampoline(src_code: int, src_len: int, src_va: int, min_hook_bytes: int,
                          tramp_out: int, tramp_cap: int, tramp_va: int) -> int {
-    if (src_code <= 0 || tramp_out <= 0 || min_hook_bytes <= 0) { return -1; }
+    if (src_code <= 0 || src_len <= 0 || tramp_out <= 0 || tramp_cap < 14 || min_hook_bytes <= 0) { return -1; }
     let stolen: int = 0;
     let tpos: int = 0;
     let insn: X64Insn;

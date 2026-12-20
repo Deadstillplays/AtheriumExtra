@@ -31,7 +31,7 @@ fn _toml_sb_eq(sb: int, s: int, sl: int) -> int {
 }
 
 fn toml_free(h: int, doc: int) {
-    if (doc == 0) { return; }
+    if (h == 0 || doc == 0) { return; }
     let n: int = load64(doc);
     let ka: int = load64(doc + 16);
     let sa: int = load64(doc + 40);
@@ -121,6 +121,7 @@ fn _toml_put(h: int, doc: int, full_k: int, ty: int, iv: int, sv_sb: int) {
 }
 
 fn toml_parse(h: int, src: int, slen: int) -> int {
+    if (h == 0 || slen < 0 || slen > 0x07FFFFFF || (slen > 0 && src == 0)) { return 0; }
     let cap: int = 128;
     let doc: int = heap_alloc(h, 48);
     if (doc == 0) { return 0; }
@@ -248,15 +249,26 @@ fn toml_parse(h: int, src: int, slen: int) -> int {
                         else if (ii < vb && load8(src + ii) == 43) { ii += 1; }
                         let acc: int = 0;
                         let ok: int = (ii < vb) ? 1 : 0;
+                        let lim_q: int = 922337203685477580;
+                        let lim_r: int = neg ? 8 : 7;
+                        let is_i64_min: int = 0;
                         while (ii < vb) {
                             let c: int = load8(src + ii);
                             if (c == 95) { ii += 1; continue; }
                             if (c < 48 || c > 57) { ok = 0; break; }
-                            acc = acc * 10 + (c - 48);
+                            let d: int = c - 48;
+                            if (is_i64_min != 0 || acc > lim_q || (acc == lim_q && d > lim_r)) { ok = 0; break; }
+                            if (neg != 0 && acc == lim_q && d == 8) {
+                                is_i64_min = 1;
+                                ii += 1;
+                                continue;
+                            }
+                            acc = acc * 10 + d;
                             ii += 1;
                         }
                         if (ok) {
-                            _toml_put(h, doc, full_k, TOML_INT, neg ? (0 - acc) : acc, val_sb);
+                            let ival: int = is_i64_min ? (-9223372036854775807 - 1) : (neg ? (0 - acc) : acc);
+                            _toml_put(h, doc, full_k, TOML_INT, ival, val_sb);
                         } else {
                             sb_append_raw(h, val_sb, src + va, vb - va);
                             _toml_put(h, doc, full_k, TOML_STR, 0, val_sb);
@@ -275,6 +287,7 @@ fn toml_parse(h: int, src: int, slen: int) -> int {
 }
 
 fn _toml_find(doc: int, full_key: str) -> int {
+    if (doc == 0 || full_key == 0) { return -1; }
     let n: int = load64(doc);
     let ka: int = load64(doc + 16);
     let kl: int = str_len(full_key);
@@ -319,7 +332,9 @@ fn toml_array_len(doc: int, full_key: str) -> int {
 
 // Copy item `elem_idx` of array key into out_sb. Returns 1 if found, 0 otherwise.
 fn toml_array_get(h: int, doc: int, full_key: str, elem_idx: int, out_sb: int) -> int {
+    if (out_sb == 0) { return 0; }
     sb_clear(out_sb);
+    if (h == 0 || doc == 0 || full_key == 0) { return 0; }
     let idx: int = _toml_find(doc, full_key);
     if (idx < 0) { return 0; }
     if (load64(load64(doc + 24) + idx * 8) != TOML_ARR) { return 0; }

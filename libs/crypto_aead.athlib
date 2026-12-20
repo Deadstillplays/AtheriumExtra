@@ -413,7 +413,7 @@ fn hchacha20_block(key32: int, nonce16: int, out_subkey32: int) -> int {
 
 fn xchacha20_poly1305_encrypt(key32: int, nonce24: int, aad: int, aad_len: int,
                               pt: int, pt_len: int, out_ct: int, out_tag16: int) -> int {
-    if key32 == 0 || nonce24 == 0 || out_tag16 == 0 { return -1; }
+    if key32 == 0 || nonce24 == 0 || out_tag16 == 0 || aad_len < 0 || pt_len < 0 { return -1; }
     let subkey: u8[32];
     let n12: u8[12];
     let skp: int = subkey;
@@ -429,7 +429,7 @@ fn xchacha20_poly1305_encrypt(key32: int, nonce24: int, aad: int, aad_len: int,
 
 fn xchacha20_poly1305_decrypt(key32: int, nonce24: int, aad: int, aad_len: int,
                               ct: int, ct_len: int, tag16: int, out_pt: int) -> int {
-    if key32 == 0 || nonce24 == 0 || tag16 == 0 { return -1; }
+    if key32 == 0 || nonce24 == 0 || tag16 == 0 || aad_len < 0 || ct_len < 0 { return -1; }
     let subkey: u8[32];
     let n12: u8[12];
     let skp: int = subkey;

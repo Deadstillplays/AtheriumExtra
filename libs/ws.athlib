@@ -164,7 +164,9 @@ fn ws_compute_accept_key(key_ptr: int, key_len: int, out_buf: int, out_cap: int)
 // Returns total frame bytes written, or -1 on error / buffer too small.
 fn ws_encode_frame(fin: int, opcode: int, masked: int, mask_key: int,
                    payload: int, plen: int, out_buf: int, out_cap: int) -> int {
-    if out_buf == 0 || plen < 0 || (plen > 0 && payload == 0) { return -1; }
+    if out_buf == 0 || out_cap < 2 || plen < 0 || plen > 0x7FFFFFFF || (plen > 0 && payload == 0) { return -1; }
+    let op: int = opcode & 0x0F;
+    if (op & 8) != 0 && (fin == 0 || plen > 125) { return -1; } // RFC 6455 control frames cannot fragment or exceed 125 bytes
     let hlen: int = 2;
     if plen >= 126 && plen <= 65535 { hlen += 2; }
     else if plen > 65535 { hlen += 8; }
@@ -211,7 +213,7 @@ fn ws_encode_frame(fin: int, opcode: int, masked: int, mask_key: int,
 // Returns payload length (>=0), or -1 if incomplete/invalid/exceeds `out_cap`.
 fn ws_decode_frame(frame: int, frame_len: int, hdr: *WsFrameHdr,
                    out_payload: int, out_cap: int) -> int {
-    if frame == 0 || frame_len < 2 || hdr == 0 { return -1; }
+    if frame == 0 || frame_len < 2 || hdr == 0 || (out_payload != 0 && out_cap < 0) { return -1; }
     let b0: int = load8(frame + 0) & 255;
     let b1: int = load8(frame + 1) & 255;
     let fin: int = (b0 >>> 7) & 1;
@@ -246,7 +248,8 @@ fn ws_decode_frame(frame: int, frame_len: int, hdr: *WsFrameHdr,
         }
         off += 4;
     }
-    if plen < 0 || plen > frame_len - off { return -1; }
+    if plen < 0 || plen > 0x7FFFFFFF || plen > frame_len - off { return -1; }
+    if (opcode & 8) != 0 && (fin == 0 || plen > 125) { return -1; }
     if out_payload != 0 && plen > out_cap { return -1; }
     hdr.fin = fin;
     hdr.opcode = opcode;

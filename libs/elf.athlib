@@ -94,7 +94,7 @@ fn elf64_phdr_info(buf: int, len: int, idx: int, out_info: int) -> int {
     let phentsz: int = _elf_u16(buf + 54);
     let phnum: int   = _elf_u16(buf + 56);
     let phoff: int   = _elf_u64(buf + 32);
-    if (idx >= phnum || phentsz < 56 || phoff < 64) { return -1; }
+    if (idx >= phnum || phentsz < 56 || phoff < 64 || phoff > len) { return -1; }
     if (idx > (len - phoff) / phentsz) { return -1; }
     let off: int = phoff + idx * phentsz;
     if (off + 56 > len) { return -1; }
@@ -120,8 +120,9 @@ fn elf64_vaddr_to_off(buf: int, len: int, va: int) -> int {
         if (info[0] == ELF_PT_LOAD) {
             let v0: int = info[3];
             let fsz: int = info[5];
-            if (va >= v0 && fsz > 0 && (va - v0) < fsz) {
-                return info[2] + (va - v0);
+            let foff: int = info[2];
+            if (va >= v0 && fsz > 0 && foff >= 0 && foff <= len && (va - v0) < fsz && (va - v0) <= len - foff) {
+                return foff + (va - v0);
             }
         }
     }
@@ -181,7 +182,7 @@ fn elf64_shdr_info(buf: int, len: int, idx: int, out_info: int) -> int {
     let shentsz: int = _elf_u16(buf + 58);
     let shnum: int   = _elf_u16(buf + 60);
     let shoff: int   = _elf_u64(buf + 40);
-    if (idx >= shnum || shentsz < 64 || shoff < 64) { return -1; }
+    if (idx >= shnum || shentsz < 64 || shoff < 64 || shoff > len) { return -1; }
     if (idx > (len - shoff) / shentsz) { return -1; }
     let off: int = shoff + idx * shentsz;
     if (off + 64 > len) { return -1; }
@@ -396,5 +397,164 @@ fn elf64_build_exec_wx(out: int, out_cap: int, base_vaddr: int,
         _elf_w64(ph + 32, data_len); _elf_w64(ph + 40, data_len); _elf_w64(ph + 48, 0x1000);
         mem_copy(out + rw_off, data, data_len);
     }
+    return total;
+}
+
+// Build an Android 15+/Linux-compatible ET_DYN shared library (`.so`) with 16 KiB (0x4000) p_align.
+// Emits 4 PT_LOAD/PT_DYNAMIC segments, .hash, .dynsym (exporting `export_sym_name`), .dynstr, .text, .dynamic,
+// and clean section headers verifiable by `readelf -hlWd`.
+fn elf64_build_shared_so(out: int, out_cap: int,
+                         code: int, code_len: int,
+                         rodata: int, rodata_len: int,
+                         machine: int, export_sym_name: int) -> int {
+    if (out <= 0 || code <= 0 || code_len <= 0) { return -1; }
+    let sym_name: int = (export_sym_name != 0 && str_len(export_sym_name) > 0) ? export_sym_name : str_addr("ath_entry");
+    let sym_nlen: int = str_len(sym_name);
+    if (sym_nlen > 128) { return -1; }
+
+    let align: int = 0x4000; // 16 KiB page alignment
+    let ph_cnt: int = 5;     // 4 PT_LOAD (headers, .text, .ro, .dynamic) + PT_DYNAMIC
+    let sh_cnt: int = 7;     // NULL, .hash, .dynsym, .dynstr, .text, .dynamic, .shstrtab
+    let shoff: int = 0x200;
+    let shstroff: int = 0x400;
+    let shstr_bytes: str = "\0.hash\0.dynsym\0.dynstr\0.text\0.dynamic\0.shstrtab\0";
+    let shstr_len: int = 47;
+    let hdr_sz: int = shstroff + shstr_len;
+
+    let code_off: int = align; // 0x4000
+    let ro_off: int = code_off + ((code_len + align - 1) & (0 - align));
+    let hash_off: int = ro_off;
+    let hash_sz: int = 20;
+    let dynsym_off: int = hash_off + 24;
+    let dynsym_sz: int = 48; // 2 entries * 24B
+    let dynstr_off: int = dynsym_off + dynsym_sz;
+    let so_name: str = "libapp.so";
+    let dynstr_sz: int = 1 + 9 + 1 + sym_nlen + 1;
+    let ro_data_rel: int = ((dynsym_sz + 24 + dynstr_sz + 15) & (-16));
+    let ro_tot_sz: int = ro_data_rel + ((rodata != 0 && rodata_len > 0) ? rodata_len : 0);
+
+    let dyn_off: int = ro_off + ((ro_tot_sz + align - 1) & (0 - align));
+    let dyn_sz: int = 8 * 16; // 8 Elf64_Dyn entries
+    let total: int = dyn_off + dyn_sz;
+    if (total > out_cap) { return -1; }
+
+    mem_fill(out, total, 0);
+
+    // Ehdr
+    _elf_w32(out + 0, ELF_MAGIC);
+    store8(out + 4, ELF_CLASS64);
+    store8(out + 5, ELF_DATA_LSB);
+    store8(out + 6, 1);
+    _elf_w16(out + 16, ELF_ET_DYN);
+    _elf_w16(out + 18, machine);
+    _elf_w32(out + 20, 1);
+    _elf_w64(out + 24, code_off); // e_entry
+    _elf_w64(out + 32, 64);       // e_phoff
+    _elf_w64(out + 40, shoff);    // e_shoff
+    _elf_w16(out + 52, 64);
+    _elf_w16(out + 54, 56);
+    _elf_w16(out + 56, ph_cnt);
+    _elf_w16(out + 58, 64);
+    _elf_w16(out + 60, sh_cnt);
+    _elf_w16(out + 62, 6);        // e_shstrndx
+
+    // Phdr 0: headers (R)
+    let ph: int = out + 64;
+    _elf_w32(ph + 0, ELF_PT_LOAD); _elf_w32(ph + 4, ELF_PF_R);
+    _elf_w64(ph + 8, 0); _elf_w64(ph + 16, 0); _elf_w64(ph + 24, 0);
+    _elf_w64(ph + 32, hdr_sz); _elf_w64(ph + 40, hdr_sz); _elf_w64(ph + 48, align);
+    ph += 56;
+
+    // Phdr 1: .text (RX)
+    _elf_w32(ph + 0, ELF_PT_LOAD); _elf_w32(ph + 4, ELF_PF_R | ELF_PF_X);
+    _elf_w64(ph + 8, code_off); _elf_w64(ph + 16, code_off); _elf_w64(ph + 24, code_off);
+    _elf_w64(ph + 32, code_len); _elf_w64(ph + 40, code_len); _elf_w64(ph + 48, align);
+    ph += 56;
+
+    // Phdr 2: .ro (.hash + .dynsym + .dynstr + .rodata) (R)
+    _elf_w32(ph + 0, ELF_PT_LOAD); _elf_w32(ph + 4, ELF_PF_R);
+    _elf_w64(ph + 8, ro_off); _elf_w64(ph + 16, ro_off); _elf_w64(ph + 24, ro_off);
+    _elf_w64(ph + 32, ro_tot_sz); _elf_w64(ph + 40, ro_tot_sz); _elf_w64(ph + 48, align);
+    ph += 56;
+
+    // Phdr 3: .dynamic (RW)
+    _elf_w32(ph + 0, ELF_PT_LOAD); _elf_w32(ph + 4, ELF_PF_R | ELF_PF_W);
+    _elf_w64(ph + 8, dyn_off); _elf_w64(ph + 16, dyn_off); _elf_w64(ph + 24, dyn_off);
+    _elf_w64(ph + 32, dyn_sz); _elf_w64(ph + 40, dyn_sz); _elf_w64(ph + 48, align);
+    ph += 56;
+
+    // Phdr 4: PT_DYNAMIC (RW)
+    _elf_w32(ph + 0, 2); _elf_w32(ph + 4, ELF_PF_R | ELF_PF_W);
+    _elf_w64(ph + 8, dyn_off); _elf_w64(ph + 16, dyn_off); _elf_w64(ph + 24, dyn_off);
+    _elf_w64(ph + 32, dyn_sz); _elf_w64(ph + 40, dyn_sz); _elf_w64(ph + 48, 8);
+
+    // Populate .shstrtab
+    mem_copy(out + shstroff, str_addr(shstr_bytes), shstr_len);
+
+    // Populate .text
+    mem_copy(out + code_off, code, code_len);
+
+    // Populate .hash (nbucket=1, nchain=2, bucket[0]=1)
+    _elf_w32(out + hash_off + 0, 1);
+    _elf_w32(out + hash_off + 4, 2);
+    _elf_w32(out + hash_off + 8, 1);
+
+    // Populate .dynstr & .dynsym
+    store8(out + dynstr_off, 0);
+    mem_copy(out + dynstr_off + 1, str_addr(so_name), 9);
+    store8(out + dynstr_off + 10, 0);
+    mem_copy(out + dynstr_off + 11, sym_name, sym_nlen);
+    store8(out + dynstr_off + 11 + sym_nlen, 0);
+
+    let sym1: int = out + dynsym_off + 24;
+    _elf_w32(sym1 + 0, 11);           // st_name = sym_name
+    store8(sym1 + 4, 0x12);           // STB_GLOBAL | STT_FUNC
+    store8(sym1 + 5, 0);
+    _elf_w16(sym1 + 6, 4);            // st_shndx = .text section idx 4
+    _elf_w64(sym1 + 8, code_off);     // st_value
+    _elf_w64(sym1 + 16, code_len);    // st_size
+
+    if (rodata != 0 && rodata_len > 0) {
+        mem_copy(out + ro_off + ro_data_rel, rodata, rodata_len);
+    }
+
+    // Populate .dynamic
+    let dp: int = out + dyn_off;
+    _elf_w64(dp + 0, 14);         _elf_w64(dp + 8, 1);           // DT_SONAME
+    _elf_w64(dp + 16, 4);         _elf_w64(dp + 24, hash_off);   // DT_HASH
+    _elf_w64(dp + 32, 5);         _elf_w64(dp + 40, dynstr_off); // DT_STRTAB
+    _elf_w64(dp + 48, 6);         _elf_w64(dp + 56, dynsym_off); // DT_SYMTAB
+    _elf_w64(dp + 64, 10);        _elf_w64(dp + 72, dynstr_sz);  // DT_STRSZ
+    _elf_w64(dp + 80, 11);        _elf_w64(dp + 88, 24);         // DT_SYMENT
+    _elf_w64(dp + 96, 0x6FFFFFFB); _elf_w64(dp + 104, 0);        // DT_FLAGS_1
+    _elf_w64(dp + 112, 0);        _elf_w64(dp + 120, 0);         // DT_NULL
+
+    // Populate Shdrs at shoff (idx 0 = SHT_NULL already zeroed)
+    let sh: int = out + shoff + 64;
+    // 1: .hash (name off=1)
+    _elf_w32(sh + 0, 1);  _elf_w32(sh + 4, 5); _elf_w64(sh + 8, 2);
+    _elf_w64(sh + 16, hash_off); _elf_w64(sh + 24, hash_off); _elf_w64(sh + 32, hash_sz);
+    _elf_w32(sh + 40, 2); _elf_w64(sh + 48, 4); _elf_w64(sh + 56, 4); sh += 64;
+    // 2: .dynsym (name off=7)
+    _elf_w32(sh + 0, 7);  _elf_w32(sh + 4, ELF_SHT_DYNSYM); _elf_w64(sh + 8, 2);
+    _elf_w64(sh + 16, dynsym_off); _elf_w64(sh + 24, dynsym_off); _elf_w64(sh + 32, dynsym_sz);
+    _elf_w32(sh + 40, 3); _elf_w32(sh + 44, 1); _elf_w64(sh + 48, 8); _elf_w64(sh + 56, 24); sh += 64;
+    // 3: .dynstr (name off=15)
+    _elf_w32(sh + 0, 15); _elf_w32(sh + 4, ELF_SHT_STRTAB); _elf_w64(sh + 8, 2);
+    _elf_w64(sh + 16, dynstr_off); _elf_w64(sh + 24, dynstr_off); _elf_w64(sh + 32, dynstr_sz);
+    _elf_w64(sh + 48, 1); sh += 64;
+    // 4: .text (name off=23)
+    _elf_w32(sh + 0, 23); _elf_w32(sh + 4, 1); _elf_w64(sh + 8, 6);
+    _elf_w64(sh + 16, code_off); _elf_w64(sh + 24, code_off); _elf_w64(sh + 32, code_len);
+    _elf_w64(sh + 48, 16); sh += 64;
+    // 5: .dynamic (name off=29)
+    _elf_w32(sh + 0, 29); _elf_w32(sh + 4, 6); _elf_w64(sh + 8, 3);
+    _elf_w64(sh + 16, dyn_off); _elf_w64(sh + 24, dyn_off); _elf_w64(sh + 32, dyn_sz);
+    _elf_w32(sh + 40, 3); _elf_w64(sh + 48, 8); _elf_w64(sh + 56, 16); sh += 64;
+    // 6: .shstrtab (name off=38)
+    _elf_w32(sh + 0, 38); _elf_w32(sh + 4, ELF_SHT_STRTAB); _elf_w64(sh + 8, 0);
+    _elf_w64(sh + 16, 0); _elf_w64(sh + 24, shstroff); _elf_w64(sh + 32, shstr_len);
+    _elf_w64(sh + 48, 1);
+
     return total;
 }

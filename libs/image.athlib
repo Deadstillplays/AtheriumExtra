@@ -14,6 +14,7 @@ use deflate;
 fn img_new(heap: int, w: int, h: int) -> int {
     let ww: int = w < 1 ? 1 : w;
     let hh: int = h < 1 ? 1 : h;
+    if (ww > 65536 || hh > 65536 || ww * hh > 67108864) { return 0; }
     let im: int = heap_alloc(heap, 24);
     if (im == 0) { return 0; }
     let bytes: int = ww * hh * 4;
@@ -303,7 +304,7 @@ fn img_decode_bmp(heap: int, src: int, len: int) -> int {
     let h: int = top_down != 0 ? (0 - h_raw) : h_raw;
     if (h > 16384) { return 0; }
     let row_stride: int = ((w * (bpp / 8) + 3) / 4) * 4;
-    if (data_off < 54 || data_off + row_stride * h > len) { return 0; }
+    if (data_off < 54 || data_off > len || row_stride * h > len - data_off) { return 0; }
     let im: int = img_new(heap, w, h);
     if (im == 0) { return 0; }
     let bypp: int = bpp / 8;
@@ -594,31 +595,35 @@ fn img_encode_png(im: int, dst: int, cap: int) -> int {
     let w: int = load64(im);
     let h: int = load64(im + 8);
     let data: int = load64(im + 16);
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || data <= 0) { return -1; }
     let stride: int = 1 + w * 4;
     let raw_len: int = stride * h;
     // Minimum needed: sig(8) + IHDR(25) + IDAT(12 + 2 + blocks + 4) + IEND(12)
     let min_stored: int = 8 + 25 + 12 + 6 + raw_len + (raw_len / 65535 + 1) * 5 + 12;
-    if (cap < 64) { return -1; }
+    if (cap < 69) { return -1; }
 
-    // Write PNG signature + IHDR at dst[0..33)
-    store8(dst+0, 0x89); store8(dst+1, 80); store8(dst+2, 78); store8(dst+3, 71);
-    store8(dst+4, 13);   store8(dst+5, 10); store8(dst+6, 26); store8(dst+7, 10);
-    let ihdr: u8[13];
-    let ip: int = ihdr;
-    _img_st32_be(ip + 0, w); _img_st32_be(ip + 4, h);
-    store8(ip + 8, 8); store8(ip + 9, 6); store8(ip + 10, 0); store8(ip + 11, 0); store8(ip + 12, 0);
-    let pos: int = _png_write_chunk(dst, 8, 73, 72, 68, 82, ip, 13); // "IHDR"
-
-    // Try compressed zlib if caller buffer tail has room for uncompressed scanlines
-    if (cap >= pos + raw_len * 2 + 128) {
+    // Try compressed zlib if caller buffer tail has room for uncompressed scanlines BEFORE writing header
+    let pos: int = 33; // sig(8) + IHDR(25)
+    let zlen: int = -1;
+    let hdr_written: int = 0;
+    if (cap >= pos + raw_len * 2 + 128 && cap - pos - 24 - raw_len >= 16) {
+        store8(dst+0, 0x89); store8(dst+1, 80); store8(dst+2, 78); store8(dst+3, 71);
+        store8(dst+4, 13);   store8(dst+5, 10); store8(dst+6, 26); store8(dst+7, 10);
+        let ihdr: u8[13];
+        let ip: int = ihdr;
+        _img_st32_be(ip + 0, w); _img_st32_be(ip + 4, h);
+        store8(ip + 8, 8); store8(ip + 9, 6); store8(ip + 10, 0); store8(ip + 11, 0); store8(ip + 12, 0);
+        pos = _png_write_chunk(dst, 8, 73, 72, 68, 82, ip, 13); // "IHDR"
+        hdr_written = 1;
         let scratch_raw: int = dst + cap - raw_len;
         for (let y: int = 0; y < h; y += 1) {
             let row_out: int = scratch_raw + y * stride;
             store8(row_out, 0); // Filter None
             mem_copy(row_out + 1, data + y * w * 4, w * 4);
         }
-        let zlen: int = zlib_compress(scratch_raw, raw_len, dst + pos + 8, cap - pos - 24 - raw_len);
-        if (zlen > 0) {
+        let zcap: int = cap - pos - 24 - raw_len;
+        zlen = zlib_compress(scratch_raw, raw_len, dst + pos + 8, zcap);
+        if (zlen > 0 && pos + 24 + zlen <= cap) {
             pos = _png_write_chunk(dst, pos, 73, 68, 65, 84, dst + pos + 8, zlen); // "IDAT"
             pos = _png_write_chunk(dst, pos, 73, 69, 78, 68, dst + pos + 8, 0);    // "IEND"
             return pos;
@@ -626,6 +631,15 @@ fn img_encode_png(im: int, dst: int, cap: int) -> int {
     }
 
     if (cap < min_stored) { return -1; }
+    if (hdr_written == 0) {
+        store8(dst+0, 0x89); store8(dst+1, 80); store8(dst+2, 78); store8(dst+3, 71);
+        store8(dst+4, 13);   store8(dst+5, 10); store8(dst+6, 26); store8(dst+7, 10);
+        let ihdr: u8[13];
+        let ip: int = ihdr;
+        _img_st32_be(ip + 0, w); _img_st32_be(ip + 4, h);
+        store8(ip + 8, 8); store8(ip + 9, 6); store8(ip + 10, 0); store8(ip + 11, 0); store8(ip + 12, 0);
+        pos = _png_write_chunk(dst, 8, 73, 72, 68, 82, ip, 13); // "IHDR"
+    }
     let idat_body: int = dst + pos + 8;
     store8(idat_body + 0, 0x78); store8(idat_body + 1, 0x01); // zlib header
     let zp: int = 2;
@@ -702,27 +716,33 @@ fn img_decode_png(heap: int, src: int, len: int) -> int {
     let pos: int = 8;
     let w: int = 0; let h: int = 0; let ctype: int = -1;
     let idat_total: int = 0;
-    // Pass 1: parse IHDR and measure IDAT bytes
+    let saw_ihdr: int = 0;
+    // Pass 1: parse IHDR, verify chunk CRCs, and measure IDAT bytes
     let scan: int = pos;
     while (scan + 12 <= len) {
         let clen: int = _img_rd32_be(src + scan);
-        if (clen < 0 || scan + 12 + clen > len) { return 0; }
+        if (clen < 0 || clen > 0x07FFFFFF || clen > len - scan - 12) { return 0; }
+        let want_crc: int = _img_rd32_be(src + scan + 8 + clen);
+        let got_crc: int  = deflate_crc32(src + scan + 4, 4 + clen) & 0xFFFFFFFF;
+        if (got_crc != want_crc) { return 0; }
         let c0: int = load8(src+scan+4)&255; let c1: int = load8(src+scan+5)&255;
         let c2: int = load8(src+scan+6)&255; let c3: int = load8(src+scan+7)&255;
         let bd: int = src + scan + 8;
         if (c0 == 73 && c1 == 72 && c2 == 68 && c3 == 82) { // IHDR
-            if (clen < 13) { return 0; }
+            if (clen < 13 || saw_ihdr != 0) { return 0; }
+            saw_ihdr = 1;
             w = _img_rd32_be(bd + 0); h = _img_rd32_be(bd + 4);
             let depth: int = load8(bd + 8) & 255;
             ctype = load8(bd + 9) & 255;
             let comp: int = load8(bd + 10) & 255;
             let flt: int  = load8(bd + 11) & 255;
             let ilc: int  = load8(bd + 12) & 255;
-            if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || depth != 8 || comp != 0 || flt != 0 || ilc != 0) {
+            if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || w * h > 67108864 || depth != 8 || comp != 0 || flt != 0 || ilc != 0) {
                 return 0;
             }
             if (ctype != 2 && ctype != 6) { return 0; }
         } else if (c0 == 73 && c1 == 68 && c2 == 65 && c3 == 84) { // IDAT
+            if (saw_ihdr == 0 || clen > 0x07FFFFFF - idat_total) { return 0; }
             idat_total += clen;
         } else if (c0 == 73 && c1 == 69 && c2 == 78 && c3 == 68) { // IEND
             break;
@@ -743,16 +763,18 @@ fn img_decode_png(heap: int, src: int, len: int) -> int {
     scan = 8;
     while (scan + 12 <= len) {
         let clen: int = _img_rd32_be(src + scan);
+        if (clen < 0 || clen > len - scan - 12) { heap_free(heap, zbuf); heap_free(heap, raw); return 0; }
         let c0: int = load8(src+scan+4)&255; let c1: int = load8(src+scan+5)&255;
         let c2: int = load8(src+scan+6)&255; let c3: int = load8(src+scan+7)&255;
         if (c0 == 73 && c1 == 68 && c2 == 65 && c3 == 84) {
+            if (zp + clen > idat_total) { heap_free(heap, zbuf); heap_free(heap, raw); return 0; }
             if (clen > 0) { mem_copy(zbuf + zp, src + scan + 8, clen); zp += clen; }
         } else if (c0 == 73 && c1 == 69 && c2 == 78 && c3 == 68) { break; }
         scan += 12 + clen;
     }
     let dec_n: int = zlib_decompress(zbuf, zp, raw, raw_expect + 16);
     heap_free(heap, zbuf);
-    if (dec_n < raw_expect) { heap_free(heap, raw); return 0; }
+    if (dec_n != raw_expect) { heap_free(heap, raw); return 0; }
 
     let im: int = img_new(heap, w, h);
     if (im == 0) { heap_free(heap, raw); return 0; }
@@ -762,6 +784,7 @@ fn img_decode_png(heap: int, src: int, len: int) -> int {
     for (let y: int = 0; y < h; y += 1) {
         let rptr: int = raw + y * stride;
         let ft: int = load8(rptr) & 255;
+        if (ft > 4) { img_free(heap, im); heap_free(heap, raw); return 0; }
         let px: int = rptr + 1;
         let prev: int = (y > 0) ? (raw + (y - 1) * stride + 1) : 0;
         for (let i: int = 0; i < rbytes; i += 1) {

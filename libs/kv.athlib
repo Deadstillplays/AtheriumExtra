@@ -149,7 +149,7 @@ fn _kv_find_slot(kv: *KvStore, key: int, klen: int, hsh: int) -> int {
 }
 
 fn kv_put(kv_ptr: int, key: int, klen: int, val: int, vlen: int) -> int {
-    if kv_ptr == 0 || klen < 0 || vlen < 0 || (klen > 0 && key == 0) || (vlen > 0 && val == 0) { return -1; }
+    if kv_ptr == 0 || klen < 0 || vlen < 0 || klen > 0x07FFFFFF || vlen > 0x07FFFFFF || (klen > 0 && key == 0) || (vlen > 0 && val == 0) { return -1; }
     let kv: *KvStore = kv_ptr;
     if (kv.used + 1) * 10 >= kv.cap * 7 {
         let next_cap: int = ((kv.count + 1) * 10 >= kv.cap * 5) ? (kv.cap * 2) : kv.cap;
@@ -205,7 +205,7 @@ fn kv_get(kv_ptr: int, key: int, klen: int, out_val: int, out_cap: int) -> int {
     let sp: int = kv.slots + pos * KV_ENT_BYTES;
     let vlen: int = load64(sp + 40);
     if out_val != 0 {
-        if vlen > out_cap { return -1; }
+        if out_cap < 0 || vlen > out_cap { return -1; }
         if vlen > 0 { mem_copy(out_val, load64(sp + 32), vlen); }
         if vlen < out_cap { store8(out_val + vlen, 0); }
     }
@@ -327,12 +327,13 @@ fn kv_snapshot_decode(kv_ptr: int, buf: int, len: int) -> int {
     let body_len: int = len - 4;
     if _kv_crc32(buf, body_len) != _kv_rd32(buf + body_len) { return -1; }
     let cnt: int = _kv_rd32(buf + 4);
+    if cnt < 0 || cnt > (body_len - 8) / 8 { return -1; }
     let pos: int = 8;
     for (let i: int = 0; i < cnt; i += 1) {
         if pos + 8 > body_len { return -1; }
         let klen: int = _kv_rd32(buf + pos + 0);
         let vlen: int = _kv_rd32(buf + pos + 4);
-        if klen < 0 || vlen < 0 || 8 + klen + vlen > body_len - pos { return -1; }
+        if klen < 0 || vlen < 0 || klen > 0x07FFFFFF || vlen > 0x07FFFFFF || 8 + klen + vlen > body_len - pos { return -1; }
         if kv_put(kv_ptr, buf + pos + 8, klen, buf + pos + 8 + klen, vlen) != 0 { return -1; }
         pos += 8 + klen + vlen;
     }

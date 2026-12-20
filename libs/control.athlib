@@ -1,0 +1,342 @@
+// control.athlib — Pure-Atherium Embedded Control, Sensor Fusion, DSP & CAN 2.0B Framing
+// PID with anti-windup + D-filter, 1D/2D Kalman filters, Madgwick 6-DOF IMU quaternion filter,
+// RBJ biquad IIR (ctrl_biquad_*), Q16.16 fixed-point saturating DSP, and CAN 2.0B CRC-15 frames.
+// Zero libc, 100% bounds-checked, --Werror --warn-shifts clean.
+
+use math;
+
+fn _ctl_stf(buf: int, idx: int, v: float) { store64(buf + idx * 8, float_to_bits(v)); }
+fn _ctl_ldf(buf: int, idx: int) -> float { return bits_to_float(load64(buf + idx * 8)); }
+
+// ==================== PID Controller (st_f64: float[10]) ====================
+// Layout: [0]=kp [1]=ki [2]=kd [3]=out_min [4]=out_max [5]=d_alpha [6]=integral [7]=prev_err [8]=d_filt [9]=init_flag
+
+fn pid_init(st_f64: int, kp: float, ki: float, kd: float, out_min: float, out_max: float, d_alpha: float) {
+    if (st_f64 == 0) { return; }
+    _ctl_stf(st_f64, 0, kp);
+    _ctl_stf(st_f64, 1, ki);
+    _ctl_stf(st_f64, 2, kd);
+    _ctl_stf(st_f64, 3, out_min);
+    _ctl_stf(st_f64, 4, out_max);
+    _ctl_stf(st_f64, 5, clampf(d_alpha, 0.0, 1.0));
+    _ctl_stf(st_f64, 6, 0.0);
+    _ctl_stf(st_f64, 7, 0.0);
+    _ctl_stf(st_f64, 8, 0.0);
+    _ctl_stf(st_f64, 9, 0.0);
+}
+
+fn pid_step(st_f64: int, setpoint: float, meas: float, dt: float) -> float {
+    if (st_f64 == 0 || dt <= 1e-9) { return 0.0; }
+    let kp: float = _ctl_ldf(st_f64, 0);
+    let ki: float = _ctl_ldf(st_f64, 1);
+    let kd: float = _ctl_ldf(st_f64, 2);
+    let omin: float = _ctl_ldf(st_f64, 3);
+    let omax: float = _ctl_ldf(st_f64, 4);
+    let alpha: float = _ctl_ldf(st_f64, 5);
+    let integ: float = _ctl_ldf(st_f64, 6);
+    let perr: float = _ctl_ldf(st_f64, 7);
+    let dfilt: float = _ctl_ldf(st_f64, 8);
+    let inited: float = _ctl_ldf(st_f64, 9);
+
+    let err: float = setpoint - meas;
+    let raw_d: float = (inited > 0.5) ? ((err - perr) / dt) : 0.0;
+    let new_d: float = alpha * dfilt + (1.0 - alpha) * raw_d;
+    let cand_i: float = integ + err * dt;
+    let raw_u: float = kp * err + ki * cand_i + kd * new_d;
+    let clamped_u: float = clampf(raw_u, omin, omax);
+
+    // Conditional integration anti-windup: only commit integral if not saturating deeper in same direction
+    if ((raw_u <= omax && raw_u >= omin) ||
+        (raw_u > omax && err < 0.0) ||
+        (raw_u < omin && err > 0.0)) {
+        integ = cand_i;
+        raw_u = kp * err + ki * integ + kd * new_d;
+        clamped_u = clampf(raw_u, omin, omax);
+    }
+    _ctl_stf(st_f64, 6, integ);
+    _ctl_stf(st_f64, 7, err);
+    _ctl_stf(st_f64, 8, new_d);
+    _ctl_stf(st_f64, 9, 1.0);
+    return clamped_u;
+}
+
+// ==================== 1D Kalman Filter (st_f64: float[4] = [x, P, Q, R]) ====================
+
+fn kf1d_init(st_f64: int, x0: float, p0: float, q: float, r: float) {
+    if (st_f64 == 0) { return; }
+    _ctl_stf(st_f64, 0, x0);
+    _ctl_stf(st_f64, 1, p0);
+    _ctl_stf(st_f64, 2, q);
+    _ctl_stf(st_f64, 3, r);
+}
+
+fn kf1d_predict(st_f64: int, u: float) {
+    if (st_f64 == 0) { return; }
+    _ctl_stf(st_f64, 0, _ctl_ldf(st_f64, 0) + u);
+    _ctl_stf(st_f64, 1, _ctl_ldf(st_f64, 1) + _ctl_ldf(st_f64, 2));
+}
+
+fn kf1d_update(st_f64: int, z: float) -> float {
+    if (st_f64 == 0) { return 0.0; }
+    let x: float = _ctl_ldf(st_f64, 0);
+    let p: float = _ctl_ldf(st_f64, 1);
+    let r: float = _ctl_ldf(st_f64, 3);
+    let k: float = p / (p + r);
+    x += k * (z - x);
+    p *= (1.0 - k);
+    _ctl_stf(st_f64, 0, x);
+    _ctl_stf(st_f64, 1, p);
+    return x;
+}
+
+// ==================== 2D Constant-Velocity Kalman Filter (st_f64: float[9]) ====================
+// Layout: [0]=pos [1]=vel [2]=P00 [3]=P01 [4]=P10 [5]=P11 [6]=q_pos [7]=q_vel [8]=r_meas
+
+fn kf2d_init(st_f64: int, x0: float, v0: float, q_pos: float, q_vel: float, r_meas: float) {
+    if (st_f64 == 0) { return; }
+    _ctl_stf(st_f64, 0, x0); _ctl_stf(st_f64, 1, v0);
+    _ctl_stf(st_f64, 2, 1.0); _ctl_stf(st_f64, 3, 0.0);
+    _ctl_stf(st_f64, 4, 0.0); _ctl_stf(st_f64, 5, 1.0);
+    _ctl_stf(st_f64, 6, q_pos); _ctl_stf(st_f64, 7, q_vel); _ctl_stf(st_f64, 8, r_meas);
+}
+
+fn kf2d_step(st_f64: int, dt: float, z_pos: float) -> float {
+    if (st_f64 == 0) { return 0.0; }
+    let x0: float = _ctl_ldf(st_f64, 0) + _ctl_ldf(st_f64, 1) * dt;
+    let x1: float = _ctl_ldf(st_f64, 1);
+    let p00: float = _ctl_ldf(st_f64, 2);
+    let p01: float = _ctl_ldf(st_f64, 3);
+    let p10: float = _ctl_ldf(st_f64, 4);
+    let p11: float = _ctl_ldf(st_f64, 5);
+    let qp: float = _ctl_ldf(st_f64, 6);
+    let qv: float = _ctl_ldf(st_f64, 7);
+    let rm: float = _ctl_ldf(st_f64, 8);
+
+    // P = F * P * F^T + Q
+    let np00: float = p00 + dt * (p10 + p01) + dt * dt * p11 + qp;
+    let np01: float = p01 + dt * p11;
+    let np10: float = p10 + dt * p11;
+    let np11: float = p11 + qv;
+
+    // Update H = [1, 0]
+    let s: float = np00 + rm;
+    let k0: float = np00 / s;
+    let k1: float = np10 / s;
+    let y: float = z_pos - x0;
+    x0 += k0 * y;
+    x1 += k1 * y;
+
+    _ctl_stf(st_f64, 0, x0);
+    _ctl_stf(st_f64, 1, x1);
+    _ctl_stf(st_f64, 2, (1.0 - k0) * np00);
+    _ctl_stf(st_f64, 3, (1.0 - k0) * np01);
+    _ctl_stf(st_f64, 4, np10 - k1 * np00);
+    _ctl_stf(st_f64, 5, np11 - k1 * np01);
+    return x0;
+}
+
+// ==================== Madgwick 6-DOF IMU Quaternion Filter ====================
+
+fn madgwick_init(q4_f64: int, beta_ptr: int, beta: float) {
+    if (q4_f64 != 0) {
+        _ctl_stf(q4_f64, 0, 1.0);
+        _ctl_stf(q4_f64, 1, 0.0);
+        _ctl_stf(q4_f64, 2, 0.0);
+        _ctl_stf(q4_f64, 3, 0.0);
+    }
+    if (beta_ptr != 0) { _ctl_stf(beta_ptr, 0, beta); }
+}
+
+fn madgwick_update_imu(q4_f64: int, beta: float, gx: float, gy: float, gz: float,
+                       ax: float, ay: float, az: float, dt: float) -> int {
+    if (q4_f64 == 0 || dt <= 0.0) { return -1; }
+    let q0: float = _ctl_ldf(q4_f64, 0);
+    let q1: float = _ctl_ldf(q4_f64, 1);
+    let q2: float = _ctl_ldf(q4_f64, 2);
+    let q3: float = _ctl_ldf(q4_f64, 3);
+
+    let qd0: float = 0.5 * (-q1 * gx - q2 * gy - q3 * gz);
+    let qd1: float = 0.5 * ( q0 * gx + q2 * gz - q3 * gy);
+    let qd2: float = 0.5 * ( q0 * gy - q1 * gz + q3 * gx);
+    let qd3: float = 0.5 * ( q0 * gz + q1 * gy - q2 * gx);
+
+    let anorm: float = sqrt(ax * ax + ay * ay + az * az);
+    if (anorm > 1e-12) {
+        let axn: float = ax / anorm;
+        let ayn: float = ay / anorm;
+        let azn: float = az / anorm;
+        let _2q0: float = 2.0 * q0; let _2q1: float = 2.0 * q1;
+        let _2q2: float = 2.0 * q2; let _2q3: float = 2.0 * q3;
+        let _4q0: float = 4.0 * q0; let _4q1: float = 4.0 * q1; let _4q2: float = 4.0 * q2;
+        let _8q1: float = 8.0 * q1; let _8q2: float = 8.0 * q2;
+        let q0q0: float = q0 * q0; let q1q1: float = q1 * q1; let q2q2: float = q2 * q2; let q3q3: float = q3 * q3;
+
+        let s0: float = _4q0 * q2q2 + _2q2 * axn + _4q0 * q1q1 - _2q1 * ayn;
+        let s1: float = _4q1 * q3q3 - _2q3 * axn + 4.0 * q0q0 * q1 - _2q0 * ayn - _4q1 + _8q1 * q1q1 + _8q1 * q2q2 + _4q1 * azn;
+        let s2: float = 4.0 * q0q0 * q2 + _2q0 * axn + _4q2 * q3q3 - _2q3 * ayn - _4q2 + _8q2 * q1q1 + _8q2 * q2q2 + _4q2 * azn;
+        let s3: float = 4.0 * q1q1 * q3 - _2q1 * axn + 4.0 * q2q2 * q3 - _2q2 * ayn;
+        let snorm: float = sqrt(s0 * s0 + s1 * s1 + s2 * s2 + s3 * s3);
+        if (snorm > 1e-12) {
+            qd0 -= beta * (s0 / snorm);
+            qd1 -= beta * (s1 / snorm);
+            qd2 -= beta * (s2 / snorm);
+            qd3 -= beta * (s3 / snorm);
+        }
+    }
+    q0 += qd0 * dt; q1 += qd1 * dt; q2 += qd2 * dt; q3 += qd3 * dt;
+    let qn: float = sqrt(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
+    if (qn > 1e-12) { q0 /= qn; q1 /= qn; q2 /= qn; q3 /= qn; }
+    _ctl_stf(q4_f64, 0, q0); _ctl_stf(q4_f64, 1, q1);
+    _ctl_stf(q4_f64, 2, q2); _ctl_stf(q4_f64, 3, q3);
+    return 0;
+}
+
+// ==================== Biquad IIR Filter (st_f64: float[9]) ====================
+// Layout: [0]=b0 [1]=b1 [2]=b2 [3]=a1 [4]=a2 [5]=x1 [6]=x2 [7]=y1 [8]=y2
+
+fn ctrl_biquad_design(st_f64: int, kind: int, fs: float, fc: float, q_factor: float) -> int {
+    if (st_f64 == 0 || fs <= 0.0 || fc <= 0.0 || fc >= fs * 0.5 || q_factor <= 0.0) { return -1; }
+    let w0: float = 6.283185307179586 * fc / fs;
+    let cs: float = cos(w0);
+    let sn: float = sin(w0);
+    let alpha: float = sn / (2.0 * q_factor);
+    let b0: float = 1.0; let b1: float = 0.0; let b2: float = 0.0;
+    let a0: float = 1.0 + alpha;
+    let a1: float = -2.0 * cs;
+    let a2: float = 1.0 - alpha;
+    if (kind == 0) { // LPF
+        b0 = (1.0 - cs) * 0.5; b1 = 1.0 - cs; b2 = b0;
+    } else if (kind == 1) { // HPF
+        b0 = (1.0 + cs) * 0.5; b1 = -(1.0 + cs); b2 = b0;
+    } else { // BPF
+        b0 = alpha; b1 = 0.0; b2 = -alpha;
+    }
+    _ctl_stf(st_f64, 0, b0 / a0);
+    _ctl_stf(st_f64, 1, b1 / a0);
+    _ctl_stf(st_f64, 2, b2 / a0);
+    _ctl_stf(st_f64, 3, a1 / a0);
+    _ctl_stf(st_f64, 4, a2 / a0);
+    _ctl_stf(st_f64, 5, 0.0); _ctl_stf(st_f64, 6, 0.0);
+    _ctl_stf(st_f64, 7, 0.0); _ctl_stf(st_f64, 8, 0.0);
+    return 0;
+}
+
+fn ctrl_biquad_process(st_f64: int, x: float) -> float {
+    if (st_f64 == 0) { return 0.0; }
+    let x1: float = _ctl_ldf(st_f64, 5);
+    let x2: float = _ctl_ldf(st_f64, 6);
+    let y1: float = _ctl_ldf(st_f64, 7);
+    let y2: float = _ctl_ldf(st_f64, 8);
+    let y: float = _ctl_ldf(st_f64, 0) * x + _ctl_ldf(st_f64, 1) * x1 + _ctl_ldf(st_f64, 2) * x2
+                 - _ctl_ldf(st_f64, 3) * y1 - _ctl_ldf(st_f64, 4) * y2;
+    _ctl_stf(st_f64, 6, x1); _ctl_stf(st_f64, 5, x);
+    _ctl_stf(st_f64, 8, y1); _ctl_stf(st_f64, 7, y);
+    return y;
+}
+
+// ==================== Saturating Q16.16 Fixed-Point DSP ====================
+
+fn q16_add_sat(a: int, b: int) -> int {
+    let s: int = a + b;
+    if (s > 2147483647) { return 2147483647; }
+    if (s < -2147483648) { return -2147483648; }
+    return s;
+}
+
+fn q16_mul(a: int, b: int) -> int {
+    let p: int = a * b;
+    let shifted: int = p / 65536;
+    if (p < 0 && (p % 65536) != 0) { shifted -= 1; }
+    if (shifted > 2147483647) { return 2147483647; }
+    if (shifted < -2147483648) { return -2147483648; }
+    return shifted;
+}
+
+fn q16_div(a: int, b: int) -> int {
+    if (b == 0) { return (a >= 0) ? 2147483647 : -2147483648; }
+    let q: int = (a << 16) / b;
+    if (q > 2147483647) { return 2147483647; }
+    if (q < -2147483648) { return -2147483648; }
+    return q;
+}
+
+// ==================== CAN 2.0B Framing & CRC-15 ====================
+
+// Compute CAN 2.0 CRC-15 (polynomial 0x4599) over unstuffed bit values (0 or 1 per byte) in `bits_bytes[0..nbits]`.
+fn can_crc15(bits_bytes: int, nbits: int) -> int {
+    if (bits_bytes == 0 || nbits < 0) { return -1; }
+    let crc: int = 0;
+    for (let i: int = 0; i < nbits; i += 1) {
+        let bit: int = load8(bits_bytes + i) & 1;
+        let top: int = (crc >>> 14) & 1;
+        let nxt: int = bit ^ top;
+        crc = (crc << 1) & 0x7FFF;
+        if (nxt != 0) { crc = crc ^ 0x4599; }
+    }
+    return crc & 0x7FFF;
+}
+
+// Pack a CAN 2.0A/B frame into compact wire buffer (15 bytes):
+// [0..3]=id_le, [4]=flags(bit0=is_ext), [5]=dlc(0..8), [6..13]=payload(padded 0), [14..15]=crc15_le (total 16 bytes).
+fn _ctl_build_can_bits(id: int, is_ext: int, dlc: int, data: int, bits: int) -> int {
+    let nbits: int = 0;
+    // SOF = 0
+    store8(bits + nbits, 0); nbits += 1;
+    if (is_ext == 0) {
+        for (let b: int = 10; b >= 0; b -= 1) { store8(bits + nbits, (id >>> b) & 1); nbits += 1; }
+        store8(bits + nbits, 0); nbits += 1; // RTR
+        store8(bits + nbits, 0); nbits += 1; // IDE
+        store8(bits + nbits, 0); nbits += 1; // r0
+    } else {
+        for (let b: int = 28; b >= 18; b -= 1) { store8(bits + nbits, (id >>> b) & 1); nbits += 1; }
+        store8(bits + nbits, 1); nbits += 1; // SRR
+        store8(bits + nbits, 1); nbits += 1; // IDE
+        for (let b: int = 17; b >= 0; b -= 1) { store8(bits + nbits, (id >>> b) & 1); nbits += 1; }
+        store8(bits + nbits, 0); nbits += 1; // RTR
+        store8(bits + nbits, 0); nbits += 1; // r1
+        store8(bits + nbits, 0); nbits += 1; // r0
+    }
+    for (let b: int = 3; b >= 0; b -= 1) { store8(bits + nbits, (dlc >>> b) & 1); nbits += 1; }
+    for (let i: int = 0; i < dlc; i += 1) {
+        let db: int = load8(data + i) & 255;
+        for (let b: int = 7; b >= 0; b -= 1) { store8(bits + nbits, (db >>> b) & 1); nbits += 1; }
+    }
+    return nbits;
+}
+
+fn can_pack_frame(id: int, is_ext: int, dlc: int, data: int, out_buf: int, out_cap: int) -> int {
+    if (out_buf == 0 || out_cap < 16 || dlc < 0 || dlc > 8 || (dlc > 0 && data == 0)) { return -1; }
+    let mid: int = (is_ext != 0) ? (id & 0x1FFFFFFF) : (id & 0x7FF);
+    let bits: u8[128];
+    let nbits: int = _ctl_build_can_bits(mid, is_ext, dlc, data, &bits);
+    let crc: int = can_crc15(&bits, nbits);
+    store8(out_buf + 0, mid & 255);
+    store8(out_buf + 1, (mid >>> 8) & 255);
+    store8(out_buf + 2, (mid >>> 16) & 255);
+    store8(out_buf + 3, (mid >>> 24) & 255);
+    store8(out_buf + 4, (is_ext != 0) ? 1 : 0);
+    store8(out_buf + 5, dlc);
+    for (let i: int = 0; i < 8; i += 1) {
+        store8(out_buf + 6 + i, (i < dlc) ? (load8(data + i) & 255) : 0);
+    }
+    store8(out_buf + 14, crc & 255);
+    store8(out_buf + 15, (crc >>> 8) & 255);
+    return 16;
+}
+
+fn can_verify_frame(buf: int, len: int, out_id_ptr: int, out_dlc_ptr: int) -> int {
+    if (buf == 0 || len < 16) { return -1; }
+    let id: int = (load8(buf + 0) & 255) | ((load8(buf + 1) & 255) << 8) |
+                  ((load8(buf + 2) & 255) << 16) | ((load8(buf + 3) & 255) << 24);
+    let is_ext: int = load8(buf + 4) & 1;
+    let dlc: int = load8(buf + 5) & 255;
+    if (dlc > 8) { return -1; }
+    let bits: u8[128];
+    let nbits: int = _ctl_build_can_bits(id, is_ext, dlc, buf + 6, &bits);
+    let exp_crc: int = can_crc15(&bits, nbits);
+    let got_crc: int = (load8(buf + 14) & 255) | ((load8(buf + 15) & 255) << 8);
+    if (exp_crc != got_crc) { return -1; }
+    if (out_id_ptr != 0) { store64(out_id_ptr, id); }
+    if (out_dlc_ptr != 0) { store64(out_dlc_ptr, dlc); }
+    return 0;
+}

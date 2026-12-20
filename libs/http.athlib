@@ -264,11 +264,29 @@ struct HttpRequest {
     is_chunked: int
 }
 
+fn _http_eq_ci(a: int, alen: int, b: str) -> int {
+    let blen: int = str_len(b);
+    if (alen != blen) { return 0; }
+    let bp: int = str_addr(b);
+    for (let i: int = 0; i < alen; i += 1) {
+        if (http_ascii_lower(load8(a + i) & 255) != http_ascii_lower(load8(bp + i) & 255)) { return 0; }
+    }
+    return 1;
+}
+
 fn http_parse_request(raw: int, raw_len: int, out_req: *HttpRequest) -> int {
     if (raw <= 0 || raw_len <= 0 || out_req == 0) { return -1; }
     let eol: int = 0;
-    while (eol < raw_len && load8(raw + eol) != 10) { eol += 1; }
+    while (eol < raw_len && load8(raw + eol) != 10) {
+        let ch: int = load8(raw + eol) & 255;
+        if (ch == 0) { return -1; }
+        eol += 1;
+    }
     let line_end: int = (eol > 0 && load8(raw + eol - 1) == 13) ? (eol - 1) : eol;
+    for (let i: int = 0; i < line_end; i += 1) {
+        let ch: int = load8(raw + i) & 255;
+        if (ch < 32 || ch == 127) { return -1; }
+    }
     let sp1: int = 0;
     while (sp1 < line_end && load8(raw + sp1) != 32) { sp1 += 1; }
     if (sp1 == 0 || sp1 >= line_end) { return -1; }
@@ -282,7 +300,57 @@ fn http_parse_request(raw: int, raw_len: int, out_req: *HttpRequest) -> int {
     let vmin: int = 1;
     if (ver_s + 8 <= line_end && (load8(raw + ver_s + 7) & 255) == 48) { vmin = 0; }
     let boff: int = http_body_offset(raw, raw_len);
+    let hend: int = (boff >= 0) ? (boff - 2) : raw_len;
     if (boff < 0) { boff = raw_len; }
+
+    // Validate headers against request smuggling (TE+CL, duplicate conflicting CL, obs-fold / whitespace in name)
+    let seen_cl: int = 0;
+    let cl_val: int = 0;
+    let seen_te: int = 0;
+    let is_chunked: int = 0;
+    let hpos: int = (eol < raw_len) ? (eol + 1) : raw_len;
+    while (hpos < hend) {
+        let heol: int = hpos;
+        while (heol < hend && load8(raw + heol) != 10) {
+            if ((load8(raw + heol) & 255) == 0) { return -1; }
+            heol += 1;
+        }
+        let hlen: int = (heol > hpos && load8(raw + heol - 1) == 13) ? (heol - 1) : heol;
+        if (hlen > hpos) {
+            let col: int = hpos;
+            while (col < hlen && load8(raw + col) != 58) {
+                let kc: int = load8(raw + col) & 255;
+                if (kc <= 32 || kc >= 127) { return -1; } // reject whitespace / ctl in header field name
+                col += 1;
+            }
+            if (col == hpos || col >= hlen) { return -1; }
+            let vs: int = col + 1;
+            while (vs < hlen && (load8(raw + vs) == 32 || load8(raw + vs) == 9)) { vs += 1; }
+            let ve: int = hlen;
+            while (ve > vs && (load8(raw + ve - 1) == 32 || load8(raw + ve - 1) == 9)) { ve -= 1; }
+            for (let k: int = vs; k < ve; k += 1) {
+                let vc: int = load8(raw + k) & 255;
+                if ((vc < 32 && vc != 9) || vc == 127) { return -1; }
+            }
+            if (_http_eq_ci(raw + hpos, col - hpos, "Content-Length") != 0) {
+                if (vs >= ve) { return -1; }
+                let v: int = 0;
+                for (let k: int = vs; k < ve; k += 1) {
+                    let d: int = (load8(raw + k) & 255) - 48;
+                    if (d < 0 || d > 9 || v > 0x03FFFFFF) { return -1; }
+                    v = v * 10 + d;
+                }
+                if (seen_cl != 0 && v != cl_val) { return -1; }
+                seen_cl = 1; cl_val = v;
+            } else if (_http_eq_ci(raw + hpos, col - hpos, "Transfer-Encoding") != 0) {
+                seen_te = 1;
+                if (_http_eq_ci(raw + vs, ve - vs, "chunked") != 0) { is_chunked = 1; }
+            }
+        }
+        hpos = heol + 1;
+    }
+    if (seen_te != 0 && seen_cl != 0) { return -1; } // RFC 7230 §3.3.3 smuggling rejection
+
     out_req.method_off = 0;
     out_req.method_len = sp1;
     out_req.path_off   = target_start;
@@ -292,7 +360,7 @@ fn http_parse_request(raw: int, raw_len: int, out_req: *HttpRequest) -> int {
     out_req.body_off   = boff;
     out_req.body_len   = raw_len - boff;
     out_req.version_minor = vmin;
-    out_req.is_chunked = 0;
+    out_req.is_chunked = is_chunked;
     return 0;
 }
 
@@ -315,16 +383,18 @@ fn http_chunked_encode(h: int, body: int, body_len: int) -> int {
 }
 
 fn http_chunked_decode(h: int, raw: int, raw_len: int) -> int {
-    if (h == 0 || raw <= 0 || raw_len < 0) { return 0; }
+    if (h == 0 || raw <= 0 || raw_len < 5) { return 0; }
     let sb: int = sb_new(h, raw_len + 8);
     if (sb == 0) { return 0; }
     let pos: int = 0;
+    let saw_end: int = 0;
     while (pos < raw_len) {
         let csz: int = 0;
         let got: int = 0;
         while (pos < raw_len) {
             let d: int = http_hex_val(load8(raw + pos) & 255);
             if (d < 0) { break; }
+            if (csz > 0x07FFFFFF) { sb_free(h, sb); return 0; }
             csz = (csz << 4) | d;
             got = 1; pos += 1;
         }
@@ -332,13 +402,15 @@ fn http_chunked_decode(h: int, raw: int, raw_len: int) -> int {
         while (pos < raw_len && load8(raw + pos) != 10) { pos += 1; }
         if (pos >= raw_len) { sb_free(h, sb); return 0; }
         pos += 1; // '\n'
-        if (csz == 0) { break; }
+        if (csz == 0) { saw_end = 1; break; }
         if (csz > raw_len - pos) { sb_free(h, sb); return 0; }
         sb_append_raw(h, sb, raw + pos, csz);
         pos += csz;
         if (pos < raw_len && load8(raw + pos) == 13) { pos += 1; }
-        if (pos < raw_len && load8(raw + pos) == 10) { pos += 1; }
+        if (pos >= raw_len || load8(raw + pos) != 10) { sb_free(h, sb); return 0; }
+        pos += 1;
     }
+    if (saw_end == 0) { sb_free(h, sb); return 0; }
     return sb;
 }
 

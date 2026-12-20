@@ -13,6 +13,7 @@ const BW_MSB: int = 0;
 const BW_LSB: int = 1;
 
 fn bw_new(h: int, cap_bytes: int, mode: int) -> int {
+    if (h == 0 || cap_bytes < 0 || cap_bytes > 0x0FFFFFFF) { return 0; }
     let cap: int = cap_bytes;
     if (cap < 8) { cap = 8; }
     let bw: int = heap_alloc(h, 32);
@@ -35,7 +36,9 @@ fn bw_free(h: int, bw: int) {
 }
 
 fn bw_reset(bw: int) {
+    if (bw == 0) { return; }
     let buf: int = load64(bw);
+    if (buf == 0) { return; }
     let cap: int = load64(bw + 8);
     let used: int = (load64(bw + 16) + 7) / 8;
     if (used > cap) { used = cap; }
@@ -43,16 +46,18 @@ fn bw_reset(bw: int) {
     store64(bw + 16, 0);
 }
 
-fn bw_buf(bw: int) -> int { return load64(bw); }
-fn bw_bit_len(bw: int) -> int { return load64(bw + 16); }
-fn bw_byte_len(bw: int) -> int { return (load64(bw + 16) + 7) / 8; }
+fn bw_buf(bw: int) -> int { return bw != 0 ? load64(bw) : 0; }
+fn bw_bit_len(bw: int) -> int { return bw != 0 ? load64(bw + 16) : 0; }
+fn bw_byte_len(bw: int) -> int { return bw != 0 ? (load64(bw + 16) + 7) / 8 : 0; }
 
 // Write nbits (1..56) from val into stream. Returns 0 on success, -1 on overflow.
 fn bw_write_bits(bw: int, val: int, nbits: int) -> int {
+    if (bw == 0) { return -1; }
     if (nbits <= 0) { return 0; }
     if (nbits > 56) { return -1; }
     let buf: int = load64(bw);
     let cap: int = load64(bw + 8);
+    if (buf == 0 || cap < 0 || cap > 0x0FFFFFFFFFFFFFF0) { return -1; }
     let bpos: int = load64(bw + 16);
     if (cap < 0 || cap > 0x0FFFFFFFFFFFFFFF) { return -1; }
     if (nbits > cap * 8 - bpos) { return -1; }
@@ -85,6 +90,7 @@ fn bw_write_bits(bw: int, val: int, nbits: int) -> int {
 }
 
 fn bw_align_byte(bw: int) {
+    if (bw == 0) { return; }
     let bpos: int = load64(bw + 16);
     let rem: int = bpos % 8;
     if (rem != 0) { store64(bw + 16, bpos + (8 - rem)); }
@@ -96,6 +102,7 @@ fn bw_align_byte(bw: int) {
 //   +16 bitpos (int)
 //   +24 mode   (int) 0=MSB-first, 1=LSB-first
 fn br_new(h: int, buf: int, byte_len: int, mode: int) -> int {
+    if (h == 0 || byte_len < 0 || byte_len > 0x0FFFFFFFFFFFFFF0 || (byte_len > 0 && buf == 0)) { return 0; }
     let br: int = heap_alloc(h, 32);
     if (br == 0) { return 0; }
     store64(br, buf);
@@ -110,17 +117,19 @@ fn br_free(h: int, br: int) {
 }
 
 fn br_bits_left(br: int) -> int {
+    if (br == 0) { return 0; }
     return load64(br + 8) * 8 - load64(br + 16);
 }
 
 // Read nbits (1..56). Returns value (>=0) or -1 if insufficient bits.
 fn br_read_bits(br: int, nbits: int) -> int {
+    if (br == 0) { return -1; }
     if (nbits <= 0) { return 0; }
     if (nbits > 56) { return -1; }
     let buf: int = load64(br);
     let blen: int = load64(br + 8);
     let bpos: int = load64(br + 16);
-    if (bpos + nbits > blen * 8) { return -1; }
+    if (buf == 0 || blen < 0 || blen > 0x0FFFFFFFFFFFFFF0 || bpos < 0 || nbits > blen * 8 - bpos) { return -1; }
     let mode: int = load64(br + 24);
     let out: int = 0;
     if (mode == 0) {
@@ -145,6 +154,7 @@ fn br_read_bits(br: int, nbits: int) -> int {
 }
 
 fn br_align_byte(br: int) {
+    if (br == 0) { return; }
     let bpos: int = load64(br + 16);
     let rem: int = bpos % 8;
     if (rem != 0) { store64(br + 16, bpos + (8 - rem)); }
@@ -162,6 +172,7 @@ fn zigzag_decode(u: int) -> int {
 // --- Unsigned LEB128 Varint ---
 // Returns bytes written (1..10), or -1 if dst lacks space.
 fn uleb128_encode(val: int, dst: int, cap: int) -> int {
+    if (dst == 0 || cap <= 0) { return -1; }
     let v: int = val;
     let pos: int = 0;
     while (1) {
@@ -205,6 +216,6 @@ fn sleb128_encode(val: int, dst: int, cap: int) -> int {
 fn sleb128_decode(src: int, slen: int, out_val: int) -> int {
     let n: int = uleb128_decode(src, slen, out_val);
     if (n < 0) { return -1; }
-    store64(out_val, zigzag_decode(load64(out_val)));
+    if (out_val != 0) { store64(out_val, zigzag_decode(load64(out_val))); }
     return n;
 }

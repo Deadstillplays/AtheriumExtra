@@ -143,7 +143,9 @@ fn _def_decode_sym(bs: *_DefBits, tbl: int) -> int {
         code = code | b;
         let cnt: int = load16(tbl + l * 2) & 0xFFFF;
         if code - cnt < first {
-            return load16(tbl + 32 + (index + (code - first)) * 2) & 0xFFFF;
+            let sym_i: int = index + (code - first);
+            if sym_i < 0 || sym_i >= 360 { return -1; }
+            return load16(tbl + 32 + sym_i * 2) & 0xFFFF;
         }
         index += cnt;
         first += cnt;

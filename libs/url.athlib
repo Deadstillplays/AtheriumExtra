@@ -48,11 +48,41 @@ fn url_encode(h: int, src: int, slen: int, out_sb: int) {
     }
 }
 
-fn url_decode(h: int, src: int, slen: int, out_sb: int) {
+fn url_decode_strict(h: int, src: int, slen: int, out_sb: int) -> int {
+    if (h == 0 || src <= 0 || slen < 0 || out_sb == 0) { return -1; }
     sb_clear(out_sb);
     let i: int = 0;
     while (i < slen) {
-        let c: int = load8(src + i);
+        let c: int = load8(src + i) & 255;
+        if (c == 0) { return -1; }
+        if (c == 37) {
+            if (i + 2 >= slen) { return -1; }
+            let hi: int = _url_hex_val(load8(src + i + 1) & 255);
+            let lo: int = _url_hex_val(load8(src + i + 2) & 255);
+            if (hi < 0 || lo < 0) { return -1; }
+            let dec: int = (hi << 4) | lo;
+            if (dec == 0) { return -1; }
+            sb_push_char(h, out_sb, dec);
+            i += 3;
+            continue;
+        } else if (c == 43) {
+            sb_push_char(h, out_sb, 32);
+            i += 1;
+            continue;
+        }
+        sb_push_char(h, out_sb, c);
+        i += 1;
+    }
+    return 0;
+}
+
+fn url_decode(h: int, src: int, slen: int, out_sb: int) {
+    if (out_sb == 0) { return; }
+    sb_clear(out_sb);
+    if (src <= 0 || slen <= 0) { return; }
+    let i: int = 0;
+    while (i < slen) {
+        let c: int = load8(src + i) & 255;
         if (c == 37 && i + 2 < slen) {
             let hi: int = _url_hex_val(load8(src + i + 1));
             let lo: int = _url_hex_val(load8(src + i + 2));
@@ -72,6 +102,11 @@ fn url_decode(h: int, src: int, slen: int, out_sb: int) {
 }
 
 fn url_parse(h: int, src: int, slen: int) -> int {
+    if (h == 0 || src <= 0 || slen < 0 || slen > 1048576) { return 0; }
+    for (let i: int = 0; i < slen; i += 1) {
+        let c: int = load8(src + i) & 255;
+        if (c < 32 || c == 127) { return 0; }
+    }
     let u: int = heap_alloc(h, 48);
     if (u == 0) { return 0; }
     let s_sch: int = sb_new(h, 16);
@@ -151,8 +186,9 @@ fn url_parse(h: int, src: int, slen: int) -> int {
                 let c: int = load8(src + i);
                 if (c < 48 || c > 57) { ok = 0; break; }
                 port = port * 10 + (c - 48);
+                if (port > 65535) { ok = 0; break; }
             }
-            if (ok) { store64(u + 16, port); }
+            if (ok) { store64(u + 16, port); } else { url_free(h, u); return 0; }
         } else {
             sb_append_raw(h, s_hst, src + pos, slash - pos);
         }

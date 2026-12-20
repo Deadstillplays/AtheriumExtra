@@ -317,3 +317,293 @@ fn bi_divmod_small(h: int, a: int, d: int, out_rem_ptr: int) -> int {
     if (out_rem_ptr != 0) { store64(out_rem_ptr, rem * sa); }
     return q;
 }
+
+// Full multi-limb Knuth Algorithm D signed division/modulo: a = q * b + r (sign(r) == sign(a)).
+// Writes remainder BigInt to *out_rem_ptr if non-null. Returns quotient BigInt or 0 on error.
+fn bi_divmod(h: int, a: int, b: int, out_rem_ptr: int) -> int {
+    if (h == 0 || a == 0 || b == 0) { return 0; }
+    let sa: int = load64(a + 0);
+    let sb: int = load64(b + 0);
+    if (sb == 0) { return 0; }
+    if (sa == 0) {
+        if (out_rem_ptr != 0) { store64(out_rem_ptr, bi_from_int(h, 0)); }
+        return bi_from_int(h, 0);
+    }
+    if (_bi_cmp_abs(a, b) < 0) {
+        if (out_rem_ptr != 0) { store64(out_rem_ptr, bi_clone(h, a)); }
+        return bi_from_int(h, 0);
+    }
+    let nb: int = load64(b + 8);
+    if (nb == 1) {
+        let d1: int = load64(load64(b + 24));
+        let rem_box: int[1];
+        let q1: int = bi_divmod_small(h, a, d1 * sb, rem_box);
+        if (out_rem_ptr != 0) { store64(out_rem_ptr, bi_from_int(h, rem_box[0])); }
+        return q1;
+    }
+
+    let na: int = load64(a + 8);
+    let da: int = load64(a + 24);
+    let db: int = load64(b + 24);
+    let vtop: int = load64(db + (nb - 1) * 8);
+    let norm_d: int = BI_BASE / (vtop + 1);
+
+    let u: int = heap_alloc(h, (na + 2) * 8);
+    let v: int = heap_alloc(h, (nb + 1) * 8);
+    let q: int = _bi_alloc(h, na - nb + 2);
+    if (u == 0 || v == 0 || q == 0) {
+        if (u != 0) { heap_free(h, u); }
+        if (v != 0) { heap_free(h, v); }
+        if (q != 0) { bi_free(h, q); }
+        return 0;
+    }
+
+    let carry: int = 0;
+    for (let i: int = 0; i < na; i += 1) {
+        let cur: int = load64(da + i * 8) * norm_d + carry;
+        store64(u + i * 8, cur % BI_BASE);
+        carry = cur / BI_BASE;
+    }
+    store64(u + na * 8, carry);
+    store64(u + (na + 1) * 8, 0);
+
+    carry = 0;
+    for (let i: int = 0; i < nb; i += 1) {
+        let cur: int = load64(db + i * 8) * norm_d + carry;
+        store64(v + i * 8, cur % BI_BASE);
+        carry = cur / BI_BASE;
+    }
+    store64(v + nb * 8, 0);
+
+    let dq: int = load64(q + 24);
+    let vn1: int = load64(v + (nb - 1) * 8);
+    let vn2: int = load64(v + (nb - 2) * 8);
+
+    let j: int = na - nb;
+    while (j >= 0) {
+        let hi2: int = load64(u + (j + nb) * 8) * BI_BASE + load64(u + (j + nb - 1) * 8);
+        let qhat: int = hi2 / vn1;
+        let rhat: int = hi2 % vn1;
+        let uj2: int = load64(u + (j + nb - 2) * 8);
+        while (qhat >= BI_BASE || (qhat * vn2 > BI_BASE * rhat + uj2)) {
+            qhat -= 1;
+            rhat += vn1;
+            if (rhat >= BI_BASE) { break; }
+        }
+        let k: int = 0;
+        for (let i: int = 0; i < nb; i += 1) {
+            let p: int = qhat * load64(v + i * 8);
+            let sub: int = (p % BI_BASE) + k;
+            k = p / BI_BASE;
+            let cur: int = load64(u + (j + i) * 8) - sub;
+            if (cur < 0) {
+                let br: int = (0 - cur + BI_BASE - 1) / BI_BASE;
+                cur += br * BI_BASE;
+                k += br;
+            }
+            store64(u + (j + i) * 8, cur);
+        }
+        let ulast: int = load64(u + (j + nb) * 8) - k;
+        store64(u + (j + nb) * 8, ulast);
+        if (ulast < 0) {
+            qhat -= 1;
+            let c: int = 0;
+            for (let i: int = 0; i < nb; i += 1) {
+                let s: int = load64(u + (j + i) * 8) + load64(v + i * 8) + c;
+                store64(u + (j + i) * 8, s % BI_BASE);
+                c = s / BI_BASE;
+            }
+            store64(u + (j + nb) * 8, load64(u + (j + nb) * 8) + c);
+        }
+        store64(dq + j * 8, qhat);
+        j -= 1;
+    }
+
+    store64(q + 0, sa * sb);
+    store64(q + 8, na - nb + 1);
+    _bi_trim(q);
+
+    if (out_rem_ptr != 0) {
+        let r: int = _bi_alloc(h, nb);
+        if (r != 0) {
+            let dr: int = load64(r + 24);
+            let r_rem: int = 0;
+            let i: int = nb - 1;
+            while (i >= 0) {
+                let cur: int = r_rem * BI_BASE + load64(u + i * 8);
+                store64(dr + i * 8, cur / norm_d);
+                r_rem = cur % norm_d;
+                i -= 1;
+            }
+            store64(r + 0, sa);
+            store64(r + 8, nb);
+            _bi_trim(r);
+        }
+        store64(out_rem_ptr, r);
+    }
+
+    heap_free(h, u);
+    heap_free(h, v);
+    return q;
+}
+
+fn _bi_mod_pos(h: int, a: int, m: int) -> int {
+    let rem_box: int[1];
+    let q: int = bi_divmod(h, a, m, rem_box);
+    if (q == 0) { return 0; }
+    bi_free(h, q);
+    let r: int = rem_box[0];
+    if (r != 0 && load64(r + 0) < 0) {
+        let r2: int = bi_add(h, r, m);
+        bi_free(h, r);
+        r = r2;
+    }
+    return r;
+}
+
+fn bi_gcd(h: int, a: int, b: int) -> int {
+    if (h == 0 || a == 0 || b == 0) { return 0; }
+    let x: int = bi_clone(h, a);
+    let y: int = bi_clone(h, b);
+    if (x == 0 || y == 0) { bi_free(h, x); bi_free(h, y); return 0; }
+    if (load64(x) < 0) { store64(x, 1); }
+    if (load64(y) < 0) { store64(y, 1); }
+    while (load64(y) != 0) {
+        let rem_box: int[1];
+        let q: int = bi_divmod(h, x, y, rem_box);
+        bi_free(h, q);
+        bi_free(h, x);
+        x = y;
+        y = rem_box[0];
+        if (y == 0) { break; }
+    }
+    bi_free(h, y);
+    return x;
+}
+
+// Compute modular inverse a^(-1) mod m (m > 1). Returns 0 if gcd(|a|, m) != 1.
+fn bi_modinv(h: int, a: int, m: int) -> int {
+    if (h == 0 || a == 0 || m == 0 || load64(m) <= 0) { return 0; }
+    let one: int = bi_from_int(h, 1);
+    if (_bi_cmp_abs(m, one) <= 0) { bi_free(h, one); return 0; }
+    bi_free(h, one);
+
+    let r0: int = bi_clone(h, m);
+    let r1: int = _bi_mod_pos(h, a, m);
+    let t0: int = bi_from_int(h, 0);
+    let t1: int = bi_from_int(h, 1);
+    while (r1 != 0 && load64(r1) != 0) {
+        let rem_box: int[1];
+        let q: int = bi_divmod(h, r0, r1, rem_box);
+        let qt: int = bi_mul(h, q, t1);
+        let nt: int = bi_sub(h, t0, qt);
+        bi_free(h, q); bi_free(h, qt);
+        bi_free(h, t0); t0 = t1; t1 = nt;
+        bi_free(h, r0); r0 = r1; r1 = rem_box[0];
+    }
+    bi_free(h, r1);
+    bi_free(h, t1);
+    let g_ok: int = (load64(r0) == 1 && load64(r0 + 8) == 1 && load64(load64(r0 + 24)) == 1) ? 1 : 0;
+    bi_free(h, r0);
+    if (g_ok == 0) { bi_free(h, t0); return 0; }
+    if (load64(t0) < 0) {
+        let res: int = bi_add(h, t0, m);
+        bi_free(h, t0);
+        return res;
+    }
+    return t0;
+}
+
+// Compute base^exp mod mod_n (exp >= 0, mod_n > 0).
+fn bi_modpow(h: int, base: int, exp: int, mod_n: int) -> int {
+    if (h == 0 || base == 0 || exp == 0 || mod_n == 0 || load64(exp) < 0 || load64(mod_n) <= 0) { return 0; }
+    let res: int = bi_from_int(h, 1);
+    let one: int = bi_from_int(h, 1);
+    if (_bi_cmp_abs(mod_n, one) <= 0) {
+        bi_free(h, one); bi_free(h, res);
+        return bi_from_int(h, 0);
+    }
+    bi_free(h, one);
+
+    let cur: int = _bi_mod_pos(h, base, mod_n);
+    let e: int = bi_clone(h, exp);
+    while (e != 0 && load64(e) > 0) {
+        let rem_box: int[1];
+        let ne: int = bi_divmod_small(h, e, 2, rem_box);
+        if (rem_box[0] != 0) {
+            let prod: int = bi_mul(h, res, cur);
+            let nres: int = _bi_mod_pos(h, prod, mod_n);
+            bi_free(h, prod); bi_free(h, res);
+            res = nres;
+        }
+        bi_free(h, e); e = ne;
+        if (e != 0 && load64(e) > 0) {
+            let sq: int = bi_mul(h, cur, cur);
+            let ncur: int = _bi_mod_pos(h, sq, mod_n);
+            bi_free(h, sq); bi_free(h, cur);
+            cur = ncur;
+        }
+    }
+    bi_free(h, e);
+    bi_free(h, cur);
+    return res;
+}
+
+const _BI_MR_WITNESSES: int[12] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
+
+// Deterministic small-prime trial + Miller-Rabin primality test (up to 12 bases). Returns 1 if prime, 0 otherwise.
+fn bi_is_probable_prime(h: int, n: int, rounds: int) -> int {
+    if (h == 0 || n == 0 || load64(n) <= 0) { return 0; }
+    let two: int = bi_from_int(h, 2);
+    let cmp2: int = bi_cmp(n, two);
+    if (cmp2 < 0) { bi_free(h, two); return 0; }
+    if (cmp2 == 0) { bi_free(h, two); return 1; }
+    bi_free(h, two);
+
+    let r_lim: int = (rounds <= 0) ? 8 : (rounds > 12 ? 12 : rounds);
+    for (let i: int = 0; i < 12; i += 1) {
+        let p: int = _BI_MR_WITNESSES[i];
+        let bp: int = bi_from_int(h, p);
+        let c: int = bi_cmp(n, bp);
+        if (c == 0) { bi_free(h, bp); return 1; }
+        let rem_box: int[1];
+        let q: int = bi_divmod_small(h, n, p, rem_box);
+        bi_free(h, q); bi_free(h, bp);
+        if (rem_box[0] == 0) { return 0; }
+    }
+
+    let one: int = bi_from_int(h, 1);
+    let nm1: int = bi_sub(h, n, one);
+    let d: int = bi_clone(h, nm1);
+    let s: int = 0;
+    while (1) {
+        let arr: int = load64(d + 24);
+        if ((load64(arr) & 1) != 0) { break; }
+        let nd: int = bi_divmod_small(h, d, 2, 0);
+        bi_free(h, d); d = nd; s += 1;
+    }
+
+    let is_p: int = 1;
+    for (let i: int = 0; i < r_lim; i += 1) {
+        let w: int = _BI_MR_WITNESSES[i];
+        let ba: int = bi_from_int(h, w);
+        if (bi_cmp(ba, nm1) >= 0) { bi_free(h, ba); break; }
+        let x: int = bi_modpow(h, ba, d, n);
+        bi_free(h, ba);
+        if (bi_cmp(x, one) == 0 || bi_cmp(x, nm1) == 0) {
+            bi_free(h, x); continue;
+        }
+        let passed: int = 0;
+        for (let r: int = 1; r < s; r += 1) {
+            let sq: int = bi_mul(h, x, x);
+            let nx: int = _bi_mod_pos(h, sq, n);
+            bi_free(h, sq); bi_free(h, x);
+            x = nx;
+            if (bi_cmp(x, nm1) == 0) { passed = 1; break; }
+        }
+        bi_free(h, x);
+        if (passed == 0) { is_p = 0; break; }
+    }
+    bi_free(h, one); bi_free(h, nm1); bi_free(h, d);
+    return is_p;
+}

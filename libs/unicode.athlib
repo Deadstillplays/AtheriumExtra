@@ -1,0 +1,289 @@
+// unicode.athlib — Pure-Atherium UTF-8 / UTF-16 / Unicode / Grapheme / NFC Utilities
+// Strict RFC 3629 UTF-8 decoding (rejects overlongs, surrogates 0xD800..0xDFFF, >0x10FFFF).
+// Zero libc, 100% bounds-checked, 5-engine bit-exact.
+
+// Decode one UTF-8 code point from `ptr[pos..len]`.
+// Writes decoded scalar value to `*out_cp_ptr` (if non-null) and returns byte count (1..4), or -1 on invalid input.
+fn utf8_decode_one(ptr: int, len: int, pos: int, out_cp_ptr: int) -> int {
+    if (ptr == 0 || len <= 0 || pos < 0 || pos >= len) { return -1; }
+    let b0: int = load8(ptr + pos) & 255;
+    if (b0 < 0x80) {
+        if (out_cp_ptr != 0) { store64(out_cp_ptr, b0); }
+        return 1;
+    }
+    if (b0 >= 0xC2 && b0 <= 0xDF) {
+        if (pos + 2 > len) { return -1; }
+        let b1: int = load8(ptr + pos + 1) & 255;
+        if ((b1 & 0xC0) != 0x80) { return -1; }
+        let cp: int = ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+        if (cp < 0x80) { return -1; }
+        if (out_cp_ptr != 0) { store64(out_cp_ptr, cp); }
+        return 2;
+    }
+    if (b0 >= 0xE0 && b0 <= 0xEF) {
+        if (pos + 3 > len) { return -1; }
+        let b1: int = load8(ptr + pos + 1) & 255;
+        let b2: int = load8(ptr + pos + 2) & 255;
+        if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) { return -1; }
+        if (b0 == 0xE0 && b1 < 0xA0) { return -1; } // overlong
+        if (b0 == 0xED && b1 >= 0xA0) { return -1; } // UTF-16 surrogate 0xD800..0xDFFF
+        let cp: int = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+        if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) { return -1; }
+        if (out_cp_ptr != 0) { store64(out_cp_ptr, cp); }
+        return 3;
+    }
+    if (b0 >= 0xF0 && b0 <= 0xF4) {
+        if (pos + 4 > len) { return -1; }
+        let b1: int = load8(ptr + pos + 1) & 255;
+        let b2: int = load8(ptr + pos + 2) & 255;
+        let b3: int = load8(ptr + pos + 3) & 255;
+        if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) { return -1; }
+        if (b0 == 0xF0 && b1 < 0x90) { return -1; } // overlong
+        if (b0 == 0xF4 && b1 > 0x8F) { return -1; } // > 0x10FFFF
+        let cp: int = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+        if (cp < 0x10000 || cp > 0x10FFFF) { return -1; }
+        if (out_cp_ptr != 0) { store64(out_cp_ptr, cp); }
+        return 4;
+    }
+    return -1;
+}
+
+// Encode a Unicode scalar value `cp` to UTF-8 into `out[0..out_cap]`. Returns bytes written (1..4) or -1.
+fn utf8_encode_one(cp: int, out: int, out_cap: int) -> int {
+    if (out == 0 || out_cap <= 0 || cp < 0 || cp > 0x10FFFF) { return -1; }
+    if (cp >= 0xD800 && cp <= 0xDFFF) { return -1; }
+    if (cp < 0x80) {
+        if (out_cap < 1) { return -1; }
+        store8(out, cp);
+        return 1;
+    }
+    if (cp < 0x800) {
+        if (out_cap < 2) { return -1; }
+        store8(out, 0xC0 | ((cp >>> 6) & 0x1F));
+        store8(out + 1, 0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        if (out_cap < 3) { return -1; }
+        store8(out, 0xE0 | ((cp >>> 12) & 0x0F));
+        store8(out + 1, 0x80 | ((cp >>> 6) & 0x3F));
+        store8(out + 2, 0x80 | (cp & 0x3F));
+        return 3;
+    }
+    if (out_cap < 4) { return -1; }
+    store8(out, 0xF0 | ((cp >>> 18) & 0x07));
+    store8(out + 1, 0x80 | ((cp >>> 12) & 0x3F));
+    store8(out + 2, 0x80 | ((cp >>> 6) & 0x3F));
+    store8(out + 3, 0x80 | (cp & 0x3F));
+    return 4;
+}
+
+// Validate a UTF-8 buffer. Returns 1 if valid (empty valid), 0 otherwise.
+fn utf8_validate(ptr: int, len: int) -> int {
+    if (len == 0) { return 1; }
+    if (ptr == 0 || len < 0) { return 0; }
+    let pos: int = 0;
+    while (pos < len) {
+        let adv: int = utf8_decode_one(ptr, len, pos, 0);
+        if (adv <= 0) { return 0; }
+        pos += adv;
+    }
+    return 1;
+}
+
+// Count Unicode code points in valid UTF-8, or return -1 if invalid.
+fn utf8_cp_count(ptr: int, len: int) -> int {
+    if (len == 0) { return 0; }
+    if (ptr == 0 || len < 0) { return -1; }
+    let pos: int = 0;
+    let cnt: int = 0;
+    while (pos < len) {
+        let adv: int = utf8_decode_one(ptr, len, pos, 0);
+        if (adv <= 0) { return -1; }
+        pos += adv;
+        cnt += 1;
+    }
+    return cnt;
+}
+
+// Transcode UTF-8 to UTF-16LE. Returns output byte count, or -1 on error/overflow.
+fn utf8_to_utf16le(src: int, src_len: int, out: int, out_cap: int) -> int {
+    if (src_len == 0) { return 0; }
+    if (src == 0 || src_len < 0 || out == 0 || out_cap < 0) { return -1; }
+    let pos: int = 0;
+    let opos: int = 0;
+    let cp_box: int[1];
+    while (pos < src_len) {
+        let adv: int = utf8_decode_one(src, src_len, pos, cp_box);
+        if (adv <= 0) { return -1; }
+        let cp: int = cp_box[0];
+        if (cp <= 0xFFFF) {
+            if (opos + 2 > out_cap) { return -1; }
+            store8(out + opos, cp & 255);
+            store8(out + opos + 1, (cp >>> 8) & 255);
+            opos += 2;
+        } else {
+            if (opos + 4 > out_cap) { return -1; }
+            let u: int = cp - 0x10000;
+            let hi: int = 0xD800 + ((u >>> 10) & 0x3FF);
+            let lo: int = 0xDC00 + (u & 0x3FF);
+            store8(out + opos, hi & 255);
+            store8(out + opos + 1, (hi >>> 8) & 255);
+            store8(out + opos + 2, lo & 255);
+            store8(out + opos + 3, (lo >>> 8) & 255);
+            opos += 4;
+        }
+        pos += adv;
+    }
+    return opos;
+}
+
+// Transcode UTF-16LE (byte length even) to UTF-8. Rejects unpaired surrogates. Returns byte count or -1.
+fn utf16le_to_utf8(src: int, src_len: int, out: int, out_cap: int) -> int {
+    if (src_len == 0) { return 0; }
+    if (src == 0 || src_len < 0 || (src_len & 1) != 0 || out == 0 || out_cap < 0) { return -1; }
+    let pos: int = 0;
+    let opos: int = 0;
+    while (pos < src_len) {
+        let u0: int = (load8(src + pos) & 255) | ((load8(src + pos + 1) & 255) << 8);
+        pos += 2;
+        let cp: int = u0;
+        if (u0 >= 0xDC00 && u0 <= 0xDFFF) { return -1; }
+        if (u0 >= 0xD800 && u0 <= 0xDBFF) {
+            if (pos + 2 > src_len) { return -1; }
+            let u1: int = (load8(src + pos) & 255) | ((load8(src + pos + 1) & 255) << 8);
+            if (u1 < 0xDC00 || u1 > 0xDFFF) { return -1; }
+            pos += 2;
+            cp = 0x10000 + (((u0 - 0xD800) << 10) | (u1 - 0xDC00));
+        }
+        let n: int = utf8_encode_one(cp, out + opos, out_cap - opos);
+        if (n <= 0) { return -1; }
+        opos += n;
+    }
+    return opos;
+}
+
+fn unicode_is_alpha(cp: int) -> int {
+    if ((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) { return 1; }
+    if (cp >= 0x00C0 && cp <= 0x024F && cp != 0x00D7 && cp != 0x00F7) { return 1; }
+    if (cp >= 0x0370 && cp <= 0x052F) { return 1; }
+    if (cp >= 0x3040 && cp <= 0x9FFF) { return 1; }
+    if (cp >= 0xAC00 && cp <= 0xD7AF) { return 1; }
+    return 0;
+}
+
+fn unicode_is_digit(cp: int) -> int {
+    if (cp >= 48 && cp <= 57) { return 1; }
+    if (cp >= 0x0660 && cp <= 0x0669) { return 1; } // Arabic-Indic
+    if (cp >= 0xFF10 && cp <= 0xFF19) { return 1; } // Fullwidth
+    return 0;
+}
+
+fn unicode_to_lower(cp: int) -> int {
+    if (cp >= 65 && cp <= 90) { return cp + 32; }
+    if (cp >= 0x00C0 && cp <= 0x00DE && cp != 0x00D7) { return cp + 32; }
+    if (cp >= 0x0391 && cp <= 0x03AB && cp != 0x03A2) { return cp + 32; }
+    if (cp >= 0x0410 && cp <= 0x042F) { return cp + 32; }
+    return cp;
+}
+
+fn unicode_to_upper(cp: int) -> int {
+    if (cp >= 97 && cp <= 122) { return cp - 32; }
+    if (cp >= 0x00E0 && cp <= 0x00FE && cp != 0x00F7) { return cp - 32; }
+    if (cp >= 0x03B1 && cp <= 0x03CB && cp != 0x03C2) { return cp - 32; }
+    if (cp >= 0x0430 && cp <= 0x044F) { return cp - 32; }
+    return cp;
+}
+
+fn _uni_is_combining(cp: int) -> int {
+    if (cp >= 0x0300 && cp <= 0x036F) { return 1; }
+    if (cp >= 0x1AB0 && cp <= 0x1AFF) { return 1; }
+    if (cp >= 0x1DC0 && cp <= 0x1DFF) { return 1; }
+    if (cp >= 0x20D0 && cp <= 0x20FF) { return 1; }
+    if (cp >= 0xFE00 && cp <= 0xFE0F) { return 1; }
+    if (cp >= 0xFE20 && cp <= 0xFE2F) { return 1; }
+    if (cp == 0x200D) { return 1; }
+    return 0;
+}
+
+fn _uni_is_regional_ind(cp: int) -> int {
+    return (cp >= 0x1F1E6 && cp <= 0x1F1FF) ? 1 : 0;
+}
+
+// Terminal display cell width (0 for combining/control, 2 for CJK/Wide/Emoji, 1 otherwise).
+fn unicode_char_width(cp: int) -> int {
+    if (cp <= 0 || cp < 32 || (cp >= 0x7F && cp < 0xA0)) { return 0; }
+    if (_uni_is_combining(cp) != 0) { return 0; }
+    if (cp >= 0x1100 && cp <= 0x115F) { return 2; }
+    if (cp >= 0x2E80 && cp <= 0x303E) { return 2; }
+    if (cp >= 0x3040 && cp <= 0xA4CF) { return 2; }
+    if (cp >= 0xAC00 && cp <= 0xD7A3) { return 2; }
+    if (cp >= 0xF900 && cp <= 0xFAFF) { return 2; }
+    if (cp >= 0xFE30 && cp <= 0xFE6F) { return 2; }
+    if (cp >= 0xFF01 && cp <= 0xFF60) { return 2; }
+    if (cp >= 0xFFE0 && cp <= 0xFFE6) { return 2; }
+    if (cp >= 0x1F300 && cp <= 0x1FAFF) { return 2; }
+    if (cp >= 0x20000 && cp <= 0x3FFFF) { return 2; }
+    return 1;
+}
+
+// Advance past one extended grapheme cluster starting at `pos`. Returns new offset or -1 on error.
+fn unicode_grapheme_next(ptr: int, len: int, pos: int) -> int {
+    if (ptr == 0 || pos < 0 || pos >= len) { return -1; }
+    let cp_box: int[1];
+    let adv: int = utf8_decode_one(ptr, len, pos, cp_box);
+    if (adv <= 0) { return -1; }
+    let cur: int = pos + adv;
+    let first: int = cp_box[0];
+    // CR + LF stays together
+    if (first == 13 && cur < len && (load8(ptr + cur) & 255) == 10) {
+        return cur + 1;
+    }
+    if (first == 10 || first == 13) { return cur; }
+    // Regional indicator pair
+    if (_uni_is_regional_ind(first) != 0 && cur < len) {
+        let a2: int = utf8_decode_one(ptr, len, cur, cp_box);
+        if (a2 > 0 && _uni_is_regional_ind(cp_box[0]) != 0) { cur += a2; }
+    }
+    // Consume trailing combining marks, variation selectors, and ZWJ+joined scalar chains
+    while (cur < len) {
+        let a3: int = utf8_decode_one(ptr, len, cur, cp_box);
+        if (a3 <= 0) { break; }
+        let c: int = cp_box[0];
+        if (c == 0x200D) {
+            cur += a3;
+            if (cur < len) {
+                let a4: int = utf8_decode_one(ptr, len, cur, cp_box);
+                if (a4 > 0) { cur += a4; }
+            }
+            continue;
+        }
+        if (_uni_is_combining(c) != 0 || (c >= 0x1F3FB && c <= 0x1F3FF)) {
+            cur += a3;
+            continue;
+        }
+        break;
+    }
+    return cur;
+}
+
+const _UNI_NFC_TABLE: int[54] = [
+    // (base, combining, composed) triples for core Latin NFC pairs
+    65,  0x0300, 0x00C0, 65,  0x0301, 0x00C1, 65,  0x0302, 0x00C2,
+    65,  0x0303, 0x00C3, 65,  0x0308, 0x00C4, 65,  0x030A, 0x00C5,
+    67,  0x0327, 0x00C7, 69,  0x0300, 0x00C8, 69,  0x0301, 0x00C9,
+    73,  0x0301, 0x00CD, 78,  0x0303, 0x00D1, 79,  0x0301, 0x00D3,
+    85,  0x0301, 0x00DA, 85,  0x0308, 0x00DC,
+    97,  0x0300, 0x00E0, 97,  0x0301, 0x00E1, 101, 0x0301, 0x00E9,
+    117, 0x0308, 0x00FC
+];
+
+// Canonical NFC composition of (base, comb). Returns composed codepoint or -1 if none.
+fn unicode_nfc_compose_pair(base: int, comb: int) -> int {
+    for (let i: int = 0; i < 54; i += 3) {
+        if (_UNI_NFC_TABLE[i] == base && _UNI_NFC_TABLE[i + 1] == comb) {
+            return _UNI_NFC_TABLE[i + 2];
+        }
+    }
+    return -1;
+}

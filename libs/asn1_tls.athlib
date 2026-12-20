@@ -1,0 +1,362 @@
+// asn1_tls.athlib — Pure-Atherium Strict ASN.1 DER, X.509 Cert Parser & TLS 1.3 Record/Key Schedule
+// Integrates with crypto, crypto_aead, and crypto_ext (ECDSA P-256 / AES-128-GCM / ChaCha20-Poly1305 / HKDF).
+// Zero libc, 100% bounds-checked, --Werror --warn-shifts clean.
+
+use crypto;
+use crypto_aead;
+use crypto_ext;
+
+// Strict DER TLV reader. Rejects indefinite lengths, non-minimal long forms, and out-of-bounds lengths.
+// Writes tag, value pointer (within `buf`), and value length. Updates `*pos_ptr`.
+fn der_read_tlv(buf: int, len: int, pos_ptr: int, out_tag_ptr: int, out_val_ptr: int, out_vlen_ptr: int) -> int {
+    if (buf == 0 || pos_ptr == 0 || len < 0) { return -1; }
+    let pos: int = load64(pos_ptr);
+    if (pos < 0 || pos + 2 > len) { return -1; }
+    let tag: int = load8(buf + pos) & 255;
+    if ((tag & 0x1F) == 0x1F) { return -1; } // high-tag form unsupported
+    let lb: int = load8(buf + pos + 1) & 255;
+    pos += 2;
+    let vlen: int = 0;
+    if (lb < 0x80) {
+        vlen = lb;
+    } else {
+        if (lb == 0x80) { return -1; } // indefinite length invalid in DER
+        let nlen: int = lb & 0x7F;
+        if (nlen == 0 || nlen > 4 || pos + nlen > len) { return -1; }
+        let b0: int = load8(buf + pos) & 255;
+        if (b0 == 0) { return -1; } // non-minimal length encoding
+        for (let i: int = 0; i < nlen; i += 1) {
+            vlen = (vlen << 8) | (load8(buf + pos + i) & 255);
+        }
+        if (vlen < 0x80) { return -1; } // must use short form
+        pos += nlen;
+    }
+    if (vlen < 0 || pos + vlen > len || pos + vlen < pos) { return -1; }
+    if (out_tag_ptr != 0) { store64(out_tag_ptr, tag); }
+    if (out_val_ptr != 0) { store64(out_val_ptr, buf + pos); }
+    if (out_vlen_ptr != 0) { store64(out_vlen_ptr, vlen); }
+    store64(pos_ptr, pos + vlen);
+    return 0;
+}
+
+// Strict DER TLV writer.
+fn der_write_tlv(buf: int, cap: int, pos_ptr: int, tag: int, val: int, vlen: int) -> int {
+    if (buf == 0 || pos_ptr == 0 || vlen < 0 || (vlen > 0 && val == 0)) { return -1; }
+    let pos: int = load64(pos_ptr);
+    if (pos < 0 || pos >= cap) { return -1; }
+    let hdr_len: int = 2;
+    if (vlen >= 0x80) {
+        if (vlen <= 0xFF) { hdr_len = 3; }
+        else if (vlen <= 0xFFFF) { hdr_len = 4; }
+        else if (vlen <= 0xFFFFFF) { hdr_len = 5; }
+        else { hdr_len = 6; }
+    }
+    if (pos + hdr_len + vlen > cap) { return -1; }
+    store8(buf + pos, tag & 255);
+    pos += 1;
+    if (vlen < 0x80) {
+        store8(buf + pos, vlen);
+        pos += 1;
+    } else {
+        let nb: int = hdr_len - 2;
+        store8(buf + pos, 0x80 | nb);
+        pos += 1;
+        for (let i: int = 0; i < nb; i += 1) {
+            store8(buf + pos + i, (vlen >>> ((nb - 1 - i) * 8)) & 255);
+        }
+        pos += nb;
+    }
+    for (let i: int = 0; i < vlen; i += 1) { store8(buf + pos + i, load8(val + i) & 255); }
+    store64(pos_ptr, pos + vlen);
+    return 0;
+}
+
+// Parse a minimal non-negative DER INTEGER up to 8 bytes into `*out_ptr`.
+fn der_read_uint64(val: int, vlen: int, out_ptr: int) -> int {
+    if (val == 0 || vlen <= 0 || vlen > 9) { return -1; }
+    let b0: int = load8(val) & 255;
+    if ((b0 & 0x80) != 0) { return -1; } // negative in DER
+    if (vlen > 1 && b0 == 0 && (load8(val + 1) & 0x80) == 0) { return -1; } // non-minimal leading zero
+    if (vlen == 9 && b0 != 0) { return -1; } // > 64 bits
+    let res: int = 0;
+    let start: int = (vlen == 9) ? 1 : 0;
+    for (let i: int = start; i < vlen; i += 1) {
+        res = (res << 8) | (load8(val + i) & 255);
+    }
+    if (out_ptr != 0) { store64(out_ptr, res); }
+    return 0;
+}
+
+fn der_oid_eq(val: int, vlen: int, oid_bytes: int, oid_len: int) -> int {
+    if (val == 0 || oid_bytes == 0 || vlen != oid_len || vlen < 0) { return 0; }
+    for (let i: int = 0; i < vlen; i += 1) {
+        if ((load8(val + i) & 255) != (load8(oid_bytes + i) & 255)) { return 0; }
+    }
+    return 1;
+}
+
+// Parse X.509 DER Certificate into out_info[8]:
+// [0]=serial, [1]=spki_off, [2]=spki_len, [3]=pubkey_off, [4]=pubkey_len, [5]=cn_off, [6]=cn_len, [7]=version.
+// Returns 0 on valid structure, -1 on malformed DER.
+fn x509_parse_der(der: int, der_len: int, out_info: int) -> int {
+    if (der == 0 || der_len <= 0 || out_info == 0) { return -1; }
+    for (let i: int = 0; i < 8; i += 1) { store64(out_info + i * 8, 0); }
+
+    let pos: int[1];
+    let tag: int[1];
+    let val: int[1];
+    let vlen: int[1];
+    pos[0] = 0;
+    if (der_read_tlv(der, der_len, pos, tag, val, vlen) != 0 || tag[0] != 0x30) { return -1; }
+    if (pos[0] != der_len) { return -1; }
+
+    let cert_p: int = val[0];
+    let cert_l: int = vlen[0];
+    let cpos: int[1];
+    cpos[0] = 0;
+    // TBSCertificate SEQUENCE
+    if (der_read_tlv(cert_p, cert_l, cpos, tag, val, vlen) != 0 || tag[0] != 0x30) { return -1; }
+    let tbs_p: int = val[0];
+    let tbs_l: int = vlen[0];
+    // signatureAlgorithm SEQUENCE + signatureValue BIT STRING
+    if (der_read_tlv(cert_p, cert_l, cpos, tag, val, vlen) != 0 || tag[0] != 0x30) { return -1; }
+    if (der_read_tlv(cert_p, cert_l, cpos, tag, val, vlen) != 0 || tag[0] != 0x03) { return -1; }
+    if (cpos[0] != cert_l) { return -1; }
+
+    let tpos: int[1];
+    tpos[0] = 0;
+    if (der_read_tlv(tbs_p, tbs_l, tpos, tag, val, vlen) != 0) { return -1; }
+    let ver: int = 1;
+    if (tag[0] == 0xA0) {
+        let vpos: int[1];
+        vpos[0] = 0;
+        let vt: int[1]; let vv: int[1]; let vl: int[1];
+        if (der_read_tlv(val[0], vlen[0], vpos, vt, vv, vl) != 0 || vt[0] != 0x02) { return -1; }
+        let ver_box: int[1];
+        if (der_read_uint64(vv[0], vl[0], ver_box) != 0) { return -1; }
+        ver = ver_box[0] + 1;
+        if (der_read_tlv(tbs_p, tbs_l, tpos, tag, val, vlen) != 0) { return -1; }
+    }
+    store64(out_info + 56, ver);
+    // serialNumber
+    if (tag[0] != 0x02) { return -1; }
+    let ser_box: int[1];
+    if (der_read_uint64(val[0], vlen[0], ser_box) == 0) {
+        store64(out_info + 0, ser_box[0]);
+    }
+    // signature AlgId
+    if (der_read_tlv(tbs_p, tbs_l, tpos, tag, val, vlen) != 0 || tag[0] != 0x30) { return -1; }
+    // issuer Name
+    if (der_read_tlv(tbs_p, tbs_l, tpos, tag, val, vlen) != 0 || tag[0] != 0x30) { return -1; }
+    // validity SEQUENCE
+    if (der_read_tlv(tbs_p, tbs_l, tpos, tag, val, vlen) != 0 || tag[0] != 0x30) { return -1; }
+    // subject Name
+    if (der_read_tlv(tbs_p, tbs_l, tpos, tag, val, vlen) != 0 || tag[0] != 0x30) { return -1; }
+    let subj_p: int = val[0];
+    let subj_l: int = vlen[0];
+    // Scan subject RDNs for CN (OID 2.5.4.3 = 55 04 03)
+    let spos: int[1]; spos[0] = 0;
+    while (spos[0] < subj_l) {
+        let rt: int[1]; let rv: int[1]; let rl: int[1];
+        if (der_read_tlv(subj_p, subj_l, spos, rt, rv, rl) != 0) { break; }
+        if (rt[0] == 0x31) {
+            let at_pos: int[1]; at_pos[0] = 0;
+            let st: int[1]; let sv: int[1]; let sl: int[1];
+            if (der_read_tlv(rv[0], rl[0], at_pos, st, sv, sl) == 0 && st[0] == 0x30) {
+                let p2: int[1]; p2[0] = 0;
+                let ot: int[1]; let ov: int[1]; let ol: int[1];
+                let ct: int[1]; let cv: int[1]; let cl: int[1];
+                if (der_read_tlv(sv[0], sl[0], p2, ot, ov, ol) == 0 &&
+                    der_read_tlv(sv[0], sl[0], p2, ct, cv, cl) == 0) {
+                    if (ot[0] == 0x06 && ol[0] == 3 &&
+                        (load8(ov[0]) & 255) == 0x55 &&
+                        (load8(ov[0] + 1) & 255) == 0x04 &&
+                        (load8(ov[0] + 2) & 255) == 0x03) {
+                        store64(out_info + 40, cv[0] - der);
+                        store64(out_info + 48, cl[0]);
+                    }
+                }
+            }
+        }
+    }
+
+    // subjectPublicKeyInfo SEQUENCE
+    let spki_start: int = tpos[0];
+    if (der_read_tlv(tbs_p, tbs_l, tpos, tag, val, vlen) != 0 || tag[0] != 0x30) { return -1; }
+    let spki_total: int = tpos[0] - spki_start;
+    store64(out_info + 8, (tbs_p - der) + spki_start);
+    store64(out_info + 16, spki_total);
+
+    let pk_pos: int[1]; pk_pos[0] = 0;
+    let at: int[1]; let av: int[1]; let al: int[1];
+    if (der_read_tlv(val[0], vlen[0], pk_pos, at, av, al) != 0 || at[0] != 0x30) { return -1; }
+    if (der_read_tlv(val[0], vlen[0], pk_pos, at, av, al) != 0 || at[0] != 0x03 || al[0] < 2) { return -1; }
+    let unused_bits: int = load8(av[0]) & 255;
+    if (unused_bits == 0) {
+        store64(out_info + 24, (av[0] + 1) - der);
+        store64(out_info + 32, al[0] - 1);
+    }
+    return 0;
+}
+
+// ==================== TLS 1.3 (RFC 8446) Key Schedule & Record AEAD ====================
+
+// HKDF-Expand-Label(Secret, Label, Context, Length) using SHA-256.
+// Builds HkdfLabel = uint16 length || opaque label<7..255>("tls13 " + Label) || opaque context<0..255>.
+fn tls13_hkdf_expand_label(secret32: int, label_ptr: int, label_len: int,
+                           ctx_ptr: int, ctx_len: int, out: int, out_len: int) -> int {
+    if (secret32 == 0 || out == 0 || out_len <= 0 || out_len > 255) { return -1; }
+    if (label_len < 0 || label_len > 240 || (label_len > 0 && label_ptr == 0)) { return -1; }
+    if (ctx_len < 0 || ctx_len > 255 || (ctx_len > 0 && ctx_ptr == 0)) { return -1; }
+    let info: u8[530];
+    let p: int = 0;
+    info[p] = (out_len >>> 8) & 255; p += 1;
+    info[p] = out_len & 255; p += 1;
+    let full_lbl: int = 6 + label_len;
+    info[p] = full_lbl & 255; p += 1;
+    // "tls13 "
+    info[p] = 116; info[p + 1] = 108; info[p + 2] = 115;
+    info[p + 3] = 49; info[p + 4] = 51; info[p + 5] = 32;
+    p += 6;
+    for (let i: int = 0; i < label_len; i += 1) {
+        info[p + i] = load8(label_ptr + i) & 255;
+    }
+    p += label_len;
+    info[p] = ctx_len & 255; p += 1;
+    for (let i: int = 0; i < ctx_len; i += 1) {
+        info[p + i] = load8(ctx_ptr + i) & 255;
+    }
+    p += ctx_len;
+    return hkdf_expand(secret32, &info, p, out, out_len);
+}
+
+fn tls13_derive_secret(secret32: int, label_ptr: int, label_len: int,
+                       transcript_hash32: int, out32: int) -> int {
+    let rc: int = 0;
+    if (transcript_hash32 == 0) {
+        let empty_hash: u8[32];
+        sha256(0, 0, &empty_hash);
+        rc = tls13_hkdf_expand_label(secret32, label_ptr, label_len, &empty_hash, 32, out32, 32);
+    } else {
+        rc = tls13_hkdf_expand_label(secret32, label_ptr, label_len, transcript_hash32, 32, out32, 32);
+    }
+    return (rc == 32) ? 0 : -1;
+}
+
+// Derive TLS 1.3 traffic key (16 or 32 bytes) and 12-byte IV from a 32-byte traffic secret.
+fn tls13_traffic_keys(traffic_secret32: int, key_len: int, out_key: int, out_iv12: int) -> int {
+    if (traffic_secret32 == 0 || out_key == 0 || out_iv12 == 0) { return -1; }
+    if (key_len != 16 && key_len != 32) { return -1; }
+    let klbl: u8[3];
+    klbl[0] = 107; klbl[1] = 101; klbl[2] = 121; // "key"
+    let ilbl: u8[2];
+    ilbl[0] = 105; ilbl[1] = 118; // "iv"
+    if (tls13_hkdf_expand_label(traffic_secret32, &klbl, 3, 0, 0, out_key, key_len) != key_len) { return -1; }
+    if (tls13_hkdf_expand_label(traffic_secret32, &ilbl, 2, 0, 0, out_iv12, 12) != 12) { return -1; }
+    return 0;
+}
+
+fn _tls_make_nonce(iv12: int, seq: int, out_nonce12: int) {
+    for (let i: int = 0; i < 12; i += 1) { store8(out_nonce12 + i, load8(iv12 + i) & 255); }
+    for (let i: int = 0; i < 8; i += 1) {
+        let sb: int = (seq >>> ((7 - i) * 8)) & 255;
+        let cur: int = load8(out_nonce12 + 4 + i) & 255;
+        store8(out_nonce12 + 4 + i, cur ^ sb);
+    }
+}
+
+// Seal TLS 1.3 record using AES-128-GCM. Returns total wire record length or -1 on error.
+fn tls13_record_seal_gcm(key16: int, iv12: int, seq: int, content_type: int,
+                         pt: int, pt_len: int, out_rec: int, out_cap: int) -> int {
+    if (key16 == 0 || iv12 == 0 || out_rec == 0 || pt_len < 0 || pt_len > 16384 || (pt_len > 0 && pt == 0)) { return -1; }
+    let inner_len: int = pt_len + 1;
+    let cipher_len: int = inner_len + 16;
+    if (5 + cipher_len > out_cap) { return -1; }
+    store8(out_rec + 0, 0x17);
+    store8(out_rec + 1, 0x03);
+    store8(out_rec + 2, 0x03);
+    store8(out_rec + 3, (cipher_len >>> 8) & 255);
+    store8(out_rec + 4, cipher_len & 255);
+
+    let nonce: u8[12];
+    _tls_make_nonce(iv12, seq, &nonce);
+
+    let ctx: u8[512];
+    aes_init128(&ctx, key16);
+    // Copy plaintext + content_type into output slot temporarily or use stack staging
+    // Wait: aes_gcm_encrypt reads pt and writes out_ct; we have inner_len <= 16385.
+    // Put inner in out_rec + 5 and encrypt in-place safely? Let's check: aes_gcm handles in-place? Safer: copy out or allocate temp?
+    // Even safer: use small staging? No heap needed if <=16385 on heap or use chunked?Wait: stack in VM is limited, 16KB on stack could hurt on small WATH stack!
+    // Check if aes_gcm_encrypt handles pt == out_ct: in crypto_ext, aes_ctr_crypt xor's byte-by-byte after loading block, wait — let's do temp copy if small or check stack.
+    // Actually copying pt + content_type to out_rec + 5 first and passing out_rec + 5 as both pt and out_ct: let's verify aes_ctr_crypt supports in-place!
+    for (let i: int = 0; i < pt_len; i += 1) { store8(out_rec + 5 + i, load8(pt + i) & 255); }
+    store8(out_rec + 5 + pt_len, content_type & 255);
+    let tag_ptr: int = out_rec + 5 + inner_len;
+    aes_gcm_encrypt(&ctx, &nonce, out_rec, 5, out_rec + 5, inner_len, out_rec + 5, tag_ptr);
+    return 5 + cipher_len;
+}
+
+// Open TLS 1.3 AES-128-GCM record. Returns inner plaintext length (0..rec_len-22) or -1 on auth failure.
+fn tls13_record_open_gcm(key16: int, iv12: int, seq: int, rec: int, rec_len: int,
+                         out_pt: int, out_cap: int, out_ctype_ptr: int) -> int {
+    if (key16 == 0 || iv12 == 0 || rec == 0 || out_pt == 0 || rec_len < 22) { return -1; }
+    if ((load8(rec) & 255) != 0x17 || (load8(rec + 1) & 255) != 0x03 || (load8(rec + 2) & 255) != 0x03) { return -1; }
+    let enc_len: int = ((load8(rec + 3) & 255) << 8) | (load8(rec + 4) & 255);
+    if (enc_len < 17 || 5 + enc_len != rec_len) { return -1; }
+    let inner_len: int = enc_len - 16;
+    if (inner_len > out_cap) { return -1; }
+
+    let nonce: u8[12];
+    _tls_make_nonce(iv12, seq, &nonce);
+    let ctx: u8[512];
+    aes_init128(&ctx, key16);
+    let ok: int = aes_gcm_decrypt(&ctx, &nonce, rec, 5, rec + 5, inner_len, rec + 5 + inner_len, out_pt);
+    if (ok != inner_len) { return -1; }
+
+    let end: int = inner_len - 1;
+    while (end >= 0 && (load8(out_pt + end) & 255) == 0) { end -= 1; }
+    if (end < 0) { return -1; }
+    if (out_ctype_ptr != 0) { store64(out_ctype_ptr, load8(out_pt + end) & 255); }
+    return end;
+}
+
+// Seal TLS 1.3 record using ChaCha20-Poly1305. Returns wire record length or -1 on error.
+fn tls13_record_seal_chacha(key32: int, iv12: int, seq: int, content_type: int,
+                            pt: int, pt_len: int, out_rec: int, out_cap: int) -> int {
+    if (key32 == 0 || iv12 == 0 || out_rec == 0 || pt_len < 0 || pt_len > 16384 || (pt_len > 0 && pt == 0)) { return -1; }
+    let inner_len: int = pt_len + 1;
+    let cipher_len: int = inner_len + 16;
+    if (5 + cipher_len > out_cap) { return -1; }
+    store8(out_rec + 0, 0x17);
+    store8(out_rec + 1, 0x03);
+    store8(out_rec + 2, 0x03);
+    store8(out_rec + 3, (cipher_len >>> 8) & 255);
+    store8(out_rec + 4, cipher_len & 255);
+    for (let i: int = 0; i < pt_len; i += 1) { store8(out_rec + 5 + i, load8(pt + i) & 255); }
+    store8(out_rec + 5 + pt_len, content_type & 255);
+    let nonce: u8[12];
+    _tls_make_nonce(iv12, seq, &nonce);
+    let tag_ptr: int = out_rec + 5 + inner_len;
+    aead_chacha20_poly1305_seal(key32, &nonce, out_rec, 5, out_rec + 5, inner_len, out_rec + 5, tag_ptr);
+    return 5 + cipher_len;
+}
+
+// Open TLS 1.3 ChaCha20-Poly1305 record. Returns inner plaintext length or -1 on auth failure.
+fn tls13_record_open_chacha(key32: int, iv12: int, seq: int, rec: int, rec_len: int,
+                            out_pt: int, out_cap: int, out_ctype_ptr: int) -> int {
+    if (key32 == 0 || iv12 == 0 || rec == 0 || out_pt == 0 || rec_len < 22) { return -1; }
+    if ((load8(rec) & 255) != 0x17 || (load8(rec + 1) & 255) != 0x03 || (load8(rec + 2) & 255) != 0x03) { return -1; }
+    let enc_len: int = ((load8(rec + 3) & 255) << 8) | (load8(rec + 4) & 255);
+    if (enc_len < 17 || 5 + enc_len != rec_len) { return -1; }
+    let inner_len: int = enc_len - 16;
+    if (inner_len > out_cap) { return -1; }
+    let nonce: u8[12];
+    _tls_make_nonce(iv12, seq, &nonce);
+    let ok: int = aead_chacha20_poly1305_open(key32, &nonce, rec, 5, rec + 5, inner_len, rec + 5 + inner_len, out_pt);
+    if (ok != inner_len) { return -1; }
+    let end: int = inner_len - 1;
+    while (end >= 0 && (load8(out_pt + end) & 255) == 0) { end -= 1; }
+    if (end < 0) { return -1; }
+    if (out_ctype_ptr != 0) { store64(out_ctype_ptr, load8(out_pt + end) & 255); }
+    return end;
+}

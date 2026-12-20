@@ -46,9 +46,12 @@ inline fn _ce_wr64_be(p: int, v: int) {
     _ce_wr32_be(p + 4, v);
 }
 
-// Arithmetic right shift without triggering -Wshift-sign
+// Arithmetic right shift (branchless, constant-time, -Wshift-sign clean)
 inline fn _ce_asr64(x: int, sh: int) -> int {
-    return (x >= 0) ? (x >>> sh) : ((x >>> sh) | ((-1) << (64 - sh)));
+    let s: int = sh & 63;
+    let nz: int = (s | (0 - s)) >>> 63;
+    let fill: int = (0 - ((x >>> 63) & 1)) & (0 - nz);
+    return (x >>> s) | (fill << ((64 - s) & 63));
 }
 
 // ============================================================================
@@ -421,46 +424,11 @@ fn blake3_derive_key(ctx_ptr: int, ctx_len: int, ikm: int, ikm_len: int, out: in
 
 const AES_CTX_BYTES: int = 512;
 
-const _AES_SBOX: int[256] = [
-    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
-    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
-    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
-    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
-    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
-    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
-    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
-    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
-    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
-    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
-    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
-    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
-    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
-    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
-    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
-    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
-];
-const _AES_RSBOX: int[256] = [
-    0x52,0x09,0x6a,0xd5,0x30,0x36,0xa5,0x38,0xbf,0x40,0xa3,0x9e,0x81,0xf3,0xd7,0xfb,
-    0x7c,0xe3,0x39,0x82,0x9b,0x2f,0xff,0x87,0x34,0x8e,0x43,0x44,0xc4,0xde,0xe9,0xcb,
-    0x54,0x7b,0x94,0x32,0xa6,0xc2,0x23,0x3d,0xee,0x4c,0x95,0x0b,0x42,0xfa,0xc3,0x4e,
-    0x08,0x2e,0xa1,0x66,0x28,0xd9,0x24,0xb2,0x76,0x5b,0xa2,0x49,0x6d,0x8b,0xd1,0x25,
-    0x72,0xf8,0xf6,0x64,0x86,0x68,0x98,0x16,0xd4,0xa4,0x5c,0xcc,0x5d,0x65,0xb6,0x92,
-    0x6c,0x70,0x48,0x50,0xfd,0xed,0xb9,0xda,0x5e,0x15,0x46,0x57,0xa7,0x8d,0x9d,0x84,
-    0x90,0xd8,0xab,0x00,0x8c,0xbc,0xd3,0x0a,0xf7,0xe4,0x58,0x05,0xb8,0xb3,0x45,0x06,
-    0xd0,0x2c,0x1e,0x8f,0xca,0x3f,0x0f,0x02,0xc1,0xaf,0xbd,0x03,0x01,0x13,0x8a,0x6b,
-    0x3a,0x91,0x11,0x41,0x4f,0x67,0xdc,0xea,0x97,0xf2,0xcf,0xce,0xf0,0xb4,0xe6,0x73,
-    0x96,0xac,0x74,0x22,0xe7,0xad,0x35,0x85,0xe2,0xf9,0x37,0xe8,0x1c,0x75,0xdf,0x6e,
-    0x47,0xf1,0x1a,0x71,0x1d,0x29,0xc5,0x89,0x6f,0xb7,0x62,0x0e,0xaa,0x18,0xbe,0x1b,
-    0xfc,0x56,0x3e,0x4b,0xc6,0xd2,0x79,0x20,0x9a,0xdb,0xc0,0xfe,0x78,0xcd,0x5a,0xf4,
-    0x1f,0xdd,0xa8,0x33,0x88,0x07,0xc7,0x31,0xb1,0x12,0x10,0x59,0x27,0x80,0xec,0x5f,
-    0x60,0x51,0x7f,0xa9,0x19,0xb5,0x4a,0x0d,0x2d,0xe5,0x7a,0x9f,0x93,0xc9,0x9c,0xef,
-    0xa0,0xe0,0x3b,0x4d,0xae,0x2a,0xf5,0xb0,0xc8,0xeb,0xbb,0x3c,0x83,0x53,0x99,0x61,
-    0x17,0x2b,0x04,0x7e,0xba,0x77,0xd6,0x26,0xe1,0x69,0x14,0x63,0x55,0x21,0x0c,0x7d
-];
 const _AES_RCON: int[11] = [0x00,0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x1b,0x36];
 
 inline fn _aes_xt(a: int) -> int {
-    return (((a & 255) << 1) ^ (((a >>> 7) & 1) * 0x1b)) & 255;
+    let hi: int = (a >>> 7) & 1;
+    return (((a & 255) << 1) ^ ((0 - hi) & 0x1b)) & 255;
 }
 
 fn _aes_gmul(a_in: int, b_in: int) -> int {
@@ -469,15 +437,44 @@ fn _aes_gmul(a_in: int, b_in: int) -> int {
     for (let i: int = 0; i < 8; i += 1) {
         p ^= ((0 - (b & 1)) & a);
         let hi: int = (a >>> 7) & 1;
-        a = ((a << 1) ^ (hi * 0x1b)) & 255;
+        a = ((a << 1) ^ ((0 - hi) & 0x1b)) & 255;
         b = b >>> 1;
     }
     return p;
 }
 
+inline fn _aes_gf_sq(a: int) -> int { return _aes_gmul(a, a); }
+
+fn _aes_gf_inv(x: int) -> int {
+    let x2: int = _aes_gf_sq(x);
+    let x3: int = _aes_gmul(x2, x);
+    let x6: int = _aes_gf_sq(x3);
+    let x12: int = _aes_gf_sq(x6);
+    let x15: int = _aes_gmul(x12, x3);
+    let t: int = _aes_gf_sq(_aes_gf_sq(_aes_gf_sq(_aes_gf_sq(x15))));
+    let x252: int = _aes_gmul(t, x12);
+    return _aes_gmul(x252, x2);
+}
+
+inline fn _aes_rotl8(v: int, n: int) -> int {
+    let x: int = v & 255;
+    return ((x << n) | (x >>> (8 - n))) & 255;
+}
+
+// Cache-timing immune FIPS-197 forward & inverse S-boxes (zero secret-indexed RAM lookups)
+fn _aes_ct_sbox(x: int) -> int {
+    let z: int = _aes_gf_inv(x);
+    return (z ^ _aes_rotl8(z, 1) ^ _aes_rotl8(z, 2) ^ _aes_rotl8(z, 3) ^ _aes_rotl8(z, 4) ^ 0x63) & 255;
+}
+
+fn _aes_ct_rsbox(y: int) -> int {
+    let z: int = (_aes_rotl8(y, 1) ^ _aes_rotl8(y, 3) ^ _aes_rotl8(y, 6) ^ 0x05) & 255;
+    return _aes_gf_inv(z);
+}
+
 fn _aes_sub_word(w: int) -> int {
-    return (_AES_SBOX[(w >>> 24) & 255] << 24) | (_AES_SBOX[(w >>> 16) & 255] << 16) |
-           (_AES_SBOX[(w >>> 8) & 255] << 8)   | _AES_SBOX[w & 255];
+    return (_aes_ct_sbox((w >>> 24) & 255) << 24) | (_aes_ct_sbox((w >>> 16) & 255) << 16) |
+           (_aes_ct_sbox((w >>> 8) & 255) << 8)   | _aes_ct_sbox(w & 255);
 }
 
 fn _aes_init_nk(ctx: int, key: int, nk: int) {
@@ -505,6 +502,7 @@ fn aes_init256(ctx: int, key32: int) { if (ctx != 0 && key32 != 0) { _aes_init_n
 fn aes_encrypt_block(ctx: int, in16: int, out16: int) {
     if (ctx == 0 || in16 == 0 || out16 == 0) { return; }
     let nr: int = load64(ctx + 0);
+    if (nr != 10 && nr != 12 && nr != 14) { return; }
     let s: int[16];
     for (let i: int = 0; i < 16; i += 1) { s[i] = load8(in16 + i) & 255; }
     for (let c: int = 0; c < 4; c += 1) {
@@ -513,7 +511,7 @@ fn aes_encrypt_block(ctx: int, in16: int, out16: int) {
         s[c*4+2] ^= (rk >>> 8) & 255;  s[c*4+3] ^= rk & 255;
     }
     for (let r: int = 1; r <= nr; r += 1) {
-        for (let i: int = 0; i < 16; i += 1) { s[i] = _AES_SBOX[s[i]]; }
+        for (let i: int = 0; i < 16; i += 1) { s[i] = _aes_ct_sbox(s[i]); }
         let t: int = s[1]; s[1]=s[5]; s[5]=s[9]; s[9]=s[13]; s[13]=t;
         t = s[2]; s[2]=s[10]; s[10]=t; t = s[6]; s[6]=s[14]; s[14]=t;
         t = s[15]; s[15]=s[11]; s[11]=s[7]; s[7]=s[3]; s[3]=t;
@@ -534,12 +532,13 @@ fn aes_encrypt_block(ctx: int, in16: int, out16: int) {
             s[c*4+2] ^= (rk >>> 8) & 255;  s[c*4+3] ^= rk & 255;
         }
     }
-    for (let i: int = 0; i < 16; i += 1) { store8(out16 + i, s[i]); }
+    for (let i: int = 0; i < 16; i += 1) { store8(out16 + i, s[i]); s[i] = 0; }
 }
 
 fn aes_decrypt_block(ctx: int, in16: int, out16: int) {
     if (ctx == 0 || in16 == 0 || out16 == 0) { return; }
     let nr: int = load64(ctx + 0);
+    if (nr != 10 && nr != 12 && nr != 14) { return; }
     let s: int[16];
     for (let i: int = 0; i < 16; i += 1) { s[i] = load8(in16 + i) & 255; }
     for (let c: int = 0; c < 4; c += 1) {
@@ -552,7 +551,7 @@ fn aes_decrypt_block(ctx: int, in16: int, out16: int) {
         let t: int = s[13]; s[13]=s[9]; s[9]=s[5]; s[5]=s[1]; s[1]=t;
         t = s[2]; s[2]=s[10]; s[10]=t; t = s[6]; s[6]=s[14]; s[14]=t;
         t = s[3]; s[3]=s[7]; s[7]=s[11]; s[11]=s[15]; s[15]=t;
-        for (let i: int = 0; i < 16; i += 1) { s[i] = _AES_RSBOX[s[i]]; }
+        for (let i: int = 0; i < 16; i += 1) { s[i] = _aes_ct_rsbox(s[i]); }
         for (let c: int = 0; c < 4; c += 1) {
             let rk: int = load64(ctx + 8 + (r * 4 + c) * 8);
             s[c*4+0] ^= (rk >>> 24) & 255; s[c*4+1] ^= (rk >>> 16) & 255;
@@ -570,11 +569,11 @@ fn aes_decrypt_block(ctx: int, in16: int, out16: int) {
         }
         r -= 1;
     }
-    for (let i: int = 0; i < 16; i += 1) { store8(out16 + i, s[i]); }
+    for (let i: int = 0; i < 16; i += 1) { store8(out16 + i, s[i]); s[i] = 0; }
 }
 
 fn aes_ctr_crypt(ctx: int, nonce12: int, init_ctr: int, in_ptr: int, out_ptr: int, len: int) {
-    if (ctx == 0 || nonce12 == 0 || len <= 0) { return; }
+    if (ctx == 0 || nonce12 == 0 || len <= 0 || in_ptr == 0 || out_ptr == 0) { return; }
     let cb: u8[16]; let ks: u8[16];
     let cbp: int = cb; let ksp: int = ks;
     mem_copy(cbp, nonce12, 12);
@@ -653,6 +652,7 @@ fn _gcm_ghash(h16: int, aad: int, aad_len: int, ct: int, ct_len: int, out16: int
 fn aes_gcm_encrypt(ctx: int, iv12: int, aad: int, aad_len: int,
                    pt: int, pt_len: int, out_ct: int, out_tag16: int) -> int {
     if (ctx == 0 || iv12 == 0 || out_tag16 == 0 || aad_len < 0 || pt_len < 0) { return -1; }
+    if ((aad_len > 0 && aad == 0) || (pt_len > 0 && (pt == 0 || out_ct == 0))) { return -1; }
     let z: u8[16]; let h: u8[16]; let j0: u8[16]; let ej0: u8[16];
     let zp: int = z; let hp: int = h; let jp: int = j0; let ep: int = ej0;
     mem_fill(zp, 16, 0);
@@ -672,6 +672,7 @@ fn aes_gcm_encrypt(ctx: int, iv12: int, aad: int, aad_len: int,
 fn aes_gcm_decrypt(ctx: int, iv12: int, aad: int, aad_len: int,
                    ct: int, ct_len: int, tag16: int, out_pt: int) -> int {
     if (ctx == 0 || iv12 == 0 || tag16 == 0 || aad_len < 0 || ct_len < 0) { return -1; }
+    if ((aad_len > 0 && aad == 0) || (ct_len > 0 && (ct == 0 || out_pt == 0))) { return -1; }
     let z: u8[16]; let h: u8[16]; let j0: u8[16]; let ej0: u8[16]; let expect: u8[16];
     let zp: int = z; let hp: int = h; let jp: int = j0; let ep: int = ej0; let xp: int = expect;
     mem_fill(zp, 16, 0);
@@ -892,6 +893,17 @@ fn x25519_basepoint(out32: int, scalar32: int) -> int {
     return x25519_scalarmult(out32, scalar32, bp);
 }
 
+// X25519 Diffie-Hellman with RFC 7748 S6.1 all-zero small-order shared-secret check (-1 on low-order peer key)
+fn x25519_dh(out_shared32: int, priv32: int, peer_pub32: int) -> int {
+    if (x25519_scalarmult(out_shared32, priv32, peer_pub32) != 0) { return -1; }
+    let nz: int = 0;
+    for (let i: int = 0; i < 32; i += 1) {
+        nz |= (load8(out_shared32 + i) & 255);
+    }
+    if (nz == 0) { return -1; }
+    return 0;
+}
+
 const _ED_D_BYTES: int[32] = [
     0xa3,0x78,0x59,0x13,0xca,0x4d,0xeb,0x75,0xab,0xd8,0x41,0x41,0x4d,0x0a,0x70,0x00,
     0x98,0xe8,0x79,0x77,0x79,0x40,0xc7,0x8c,0x73,0xfe,0x6f,0x2b,0xee,0x6c,0x03,0x52
@@ -1003,7 +1015,31 @@ fn _ed_neq25519(a: int, b: int) -> int {
     return (acc != 0) ? 1 : 0;
 }
 
+fn _ed_check_canon_fe(p32: int) -> int {
+    let is_ff: int = ((load8(p32 + 31) & 127) == 0x7F) ? 1 : 0;
+    for (let i: int = 1; i < 31; i += 1) {
+        if ((load8(p32 + i) & 255) != 0xFF) { is_ff = 0; }
+    }
+    if (is_ff != 0 && (load8(p32 + 0) & 255) >= 0xED) { return 0; }
+    return 1;
+}
+
+fn _ed_is_torsion(pt: int) -> int {
+    let t: int[64];
+    for (let i: int = 0; i < 64; i += 1) { t[i] = load64(pt + i * 8); }
+    _ed_add(t, t); // 2P
+    _ed_add(t, t); // 4P
+    _ed_add(t, t); // 8P
+    let z0: int[16];
+    _fe_0(z0);
+    if (_ed_neq25519(t + 0, z0) == 0 && _ed_neq25519(t + 128, t + 256) == 0) {
+        return 1;
+    }
+    return 0;
+}
+
 fn _ed_unpack_neg(r: int, p32: int) -> int {
+    if (_ed_check_canon_fe(p32) == 0) { return -1; }
     let t: int[16]; let chk: int[16]; let num: int[16]; let den: int[16];
     let den2: int[16]; let den4: int[16]; let den6: int[16];
     let dd: int[16]; _ed_set_d(dd);
@@ -1035,7 +1071,10 @@ fn _ed_unpack_neg(r: int, p32: int) -> int {
     if (_ed_neq25519(chk, num) != 0) { return -1; }
 
     let xb: u8[32]; _fe_pack(xb, r + 0*128);
+    let xb_nz: int = 0;
+    for (let xi: int = 0; xi < 32; xi += 1) { xb_nz |= (load8(xb + xi) & 255); }
     let sign_bit: int = (load8(p32 + 31) >>> 7) & 1;
+    if (xb_nz == 0 && sign_bit != 0) { return -1; }
     if ((load8(xb) & 1) == sign_bit) {
         let z0: int[16]; _fe_0(z0);
         _fe_sub(r + 0*128, z0, r + 0*128);
@@ -1141,6 +1180,7 @@ fn ed25519_sign(seed32: int, pk32: int, msg: int, mlen: int, out_sig64: int) -> 
 
 fn ed25519_verify(pk32: int, msg: int, mlen: int, sig64: int) -> int {
     if (pk32 == 0 || sig64 == 0 || mlen < 0) { return 0; }
+    if (_ed_check_canon_fe(sig64) == 0) { return 0; }
     // Strict RFC 8032 canonical scalar check: s[0..31] < L
     if ((load8(sig64 + 63) & 224) != 0) { return 0; }
     let lt: int = 0; let gt: int = 0;
@@ -1158,6 +1198,7 @@ fn ed25519_verify(pk32: int, msg: int, mlen: int, sig64: int) -> int {
 
     let q: int[64];
     if (_ed_unpack_neg(q, pk32) != 0) { return 0; }
+    if (_ed_is_torsion(q) != 0) { return 0; }
 
     let h: u8[64]; let ctx: u8[216];
     sha512_init(ctx);
@@ -1177,4 +1218,730 @@ fn ed25519_verify(pk32: int, msg: int, mlen: int, sig64: int) -> int {
     let diff: int = 0;
     for (let k: int = 0; k < 32; k += 1) { diff |= ((load8(sig64 + k) ^ load8(t + k)) & 255); }
     return (diff == 0) ? 1 : 0;
+}
+
+
+// ============================================================================
+// 6. FIPS 180-4 SHA-1 & RFC 1321 MD5
+// ============================================================================
+
+inline fn _ce_rotl32(x: int, n: int) -> int {
+    let u: int = x & 0xFFFFFFFF;
+    return ((u << n) | (u >>> (32 - n))) & 0xFFFFFFFF;
+}
+
+fn _sha1_compress(st: int, blk: int) {
+    let w: int[80];
+    for (let i: int = 0; i < 16; i += 1) { w[i] = _ce_rd32_be(blk + i * 4) & 0xFFFFFFFF; }
+    for (let i: int = 16; i < 80; i += 1) {
+        w[i] = _ce_rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    }
+    let a: int = load64(st + 0);  let b: int = load64(st + 8);
+    let c: int = load64(st + 16); let d: int = load64(st + 24);
+    let e: int = load64(st + 32);
+    for (let i: int = 0; i < 80; i += 1) {
+        let f: int = 0; let k: int = 0;
+        if (i < 20) {
+            f = (b & c) | ((~b) & d); k = 0x5a827999;
+        } else if (i < 40) {
+            f = b ^ c ^ d; k = 0x6ed9eba1;
+        } else if (i < 60) {
+            f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc;
+        } else {
+            f = b ^ c ^ d; k = 0xca62c1d6;
+        }
+        let temp: int = (_ce_rotl32(a, 5) + (f & 0xFFFFFFFF) + e + k + w[i]) & 0xFFFFFFFF;
+        e = d; d = c; c = _ce_rotl32(b, 30); b = a; a = temp;
+    }
+    store64(st + 0,  (load64(st + 0)  + a) & 0xFFFFFFFF);
+    store64(st + 8,  (load64(st + 8)  + b) & 0xFFFFFFFF);
+    store64(st + 16, (load64(st + 16) + c) & 0xFFFFFFFF);
+    store64(st + 24, (load64(st + 24) + d) & 0xFFFFFFFF);
+    store64(st + 32, (load64(st + 32) + e) & 0xFFFFFFFF);
+    mem_zero_secure(w, 640);
+}
+
+fn sha1_hash(data: int, len: int, out20: int) -> int {
+    if (out20 == 0 || len < 0 || (len > 0 && data == 0)) { return -1; }
+    let st: int[5];
+    st[0] = 0x67452301; st[1] = 0xefcdab89; st[2] = 0x98badcfe;
+    st[3] = 0x10325476; st[4] = 0xc3d2e1f0;
+    let blk: u8[64];
+    let bp: int = blk;
+    let off: int = 0;
+    while (off + 64 <= len) {
+        _sha1_compress(st, data + off);
+        off += 64;
+    }
+    let rem: int = len - off;
+    mem_fill(bp, 64, 0);
+    if (rem > 0) { mem_copy(bp, data + off, rem); }
+    store8(bp + rem, 0x80);
+    if (rem >= 56) {
+        _sha1_compress(st, bp);
+        mem_fill(bp, 64, 0);
+    }
+    _ce_wr64_be(bp + 56, len << 3);
+    _sha1_compress(st, bp);
+    for (let i: int = 0; i < 5; i += 1) { _ce_wr32_be(out20 + i * 4, st[i]); }
+    mem_zero_secure(st, 40);
+    mem_zero_secure(bp, 64);
+    return 0;
+}
+
+const _MD5_S: int[64] = [
+    7,12,17,22, 7,12,17,22, 7,12,17,22, 7,12,17,22,
+    5, 9,14,20, 5, 9,14,20, 5, 9,14,20, 5, 9,14,20,
+    4,11,16,23, 4,11,16,23, 4,11,16,23, 4,11,16,23,
+    6,10,15,21, 6,10,15,21, 6,10,15,21, 6,10,15,21
+];
+
+const _MD5_K: int[64] = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391
+];
+
+fn _md5_compress(st: int, blk: int) {
+    let m: int[16];
+    for (let i: int = 0; i < 16; i += 1) { m[i] = _ce_rd32_le(blk + i * 4) & 0xFFFFFFFF; }
+    let a: int = load64(st + 0);  let b: int = load64(st + 8);
+    let c: int = load64(st + 16); let d: int = load64(st + 24);
+    for (let i: int = 0; i < 64; i += 1) {
+        let f: int = 0; let g: int = 0;
+        if (i < 16) {
+            f = (b & c) | ((~b) & d); g = i;
+        } else if (i < 32) {
+            f = (d & b) | ((~d) & c); g = (5 * i + 1) & 15;
+        } else if (i < 48) {
+            f = b ^ c ^ d; g = (3 * i + 5) & 15;
+        } else {
+            f = c ^ (b | (~d)); g = (7 * i) & 15;
+        }
+        let sum: int = (a + (f & 0xFFFFFFFF) + _MD5_K[i] + m[g]) & 0xFFFFFFFF;
+        a = d; d = c; c = b;
+        b = (b + _ce_rotl32(sum, _MD5_S[i])) & 0xFFFFFFFF;
+    }
+    store64(st + 0,  (load64(st + 0)  + a) & 0xFFFFFFFF);
+    store64(st + 8,  (load64(st + 8)  + b) & 0xFFFFFFFF);
+    store64(st + 16, (load64(st + 16) + c) & 0xFFFFFFFF);
+    store64(st + 24, (load64(st + 24) + d) & 0xFFFFFFFF);
+    mem_zero_secure(m, 128);
+}
+
+fn md5_hash(data: int, len: int, out16: int) -> int {
+    if (out16 == 0 || len < 0 || (len > 0 && data == 0)) { return -1; }
+    let st: int[4];
+    st[0] = 0x67452301; st[1] = 0xefcdab89; st[2] = 0x98badcfe; st[3] = 0x10325476;
+    let blk: u8[64];
+    let bp: int = blk;
+    let off: int = 0;
+    while (off + 64 <= len) {
+        _md5_compress(st, data + off);
+        off += 64;
+    }
+    let rem: int = len - off;
+    mem_fill(bp, 64, 0);
+    if (rem > 0) { mem_copy(bp, data + off, rem); }
+    store8(bp + rem, 0x80);
+    if (rem >= 56) {
+        _md5_compress(st, bp);
+        mem_fill(bp, 64, 0);
+    }
+    let bits: int = len << 3;
+    _ce_wr32_le(bp + 56, bits & 0xFFFFFFFF);
+    _ce_wr32_le(bp + 60, (bits >>> 32) & 0xFFFFFFFF);
+    _md5_compress(st, bp);
+    for (let i: int = 0; i < 4; i += 1) { _ce_wr32_le(out16 + i * 4, st[i]); }
+    mem_zero_secure(st, 32);
+    mem_zero_secure(bp, 64);
+    return 0;
+}
+
+// ============================================================================
+// 7. NIST P-256 (secp256r1) ECDSA + RFC 6979 + X.509 v3 DER Certificate
+//    16x16-bit limb CIOS Montgomery arithmetic (immune to int64 overflow)
+// ============================================================================
+
+const _P256_P: int[16] = [
+    0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0x0000,0x0000,
+    0x0000,0x0000,0x0000,0x0000,0x0001,0x0000,0xFFFF,0xFFFF
+];
+const _P256_N: int[16] = [
+    0x2551,0xFC63,0xCAC2,0xF3B9,0x9E84,0xA717,0xFAAD,0xBCE6,
+    0xFFFF,0xFFFF,0xFFFF,0xFFFF,0x0000,0x0000,0xFFFF,0xFFFF
+];
+const _P256_B: int[16] = [
+    0x604B,0x27D2,0x3C3E,0x3BCE,0xB0F6,0xCC53,0x06B0,0x651D,
+    0x86BC,0x7698,0xBD55,0xB3EB,0x93E7,0xAA3A,0x35D8,0x5AC6
+];
+const _P256_GX: int[16] = [
+    0xC296,0xD898,0x3945,0xF4A1,0x33A0,0x2DEB,0x7D81,0x7703,
+    0x40F2,0x63A4,0xE6E5,0xF8BC,0x4247,0xE12C,0xD1F2,0x6B17
+];
+const _P256_GY: int[16] = [
+    0x51F5,0x37BF,0x4068,0xCBB6,0x5ECE,0x6B31,0x3357,0x2BCE,
+    0x9E16,0x7C0F,0xEB4A,0x8EE7,0x7F9B,0xFE1A,0x42E2,0x4FE3
+];
+
+fn _u256_zero(o: int) { for (let i: int = 0; i < 16; i += 1) { store64(o + i * 8, 0); } }
+fn _u256_copy(o: int, a: int) { for (let i: int = 0; i < 16; i += 1) { store64(o + i * 8, load64(a + i * 8)); } }
+fn _u256_is_zero(a: int) -> int {
+    let nz: int = 0;
+    for (let i: int = 0; i < 16; i += 1) { nz |= load64(a + i * 8); }
+    return (nz == 0) ? 1 : 0;
+}
+
+fn _u256_cmp(a: int, b: int) -> int {
+    let i: int = 15;
+    while (i >= 0) {
+        let av: int = load64(a + i * 8);
+        let bv: int = load64(b + i * 8);
+        if (av > bv) { return 1; }
+        if (av < bv) { return -1; }
+        i -= 1;
+    }
+    return 0;
+}
+
+fn _u256_from_be32(o: int, b32: int) {
+    for (let i: int = 0; i < 16; i += 1) {
+        let bi: int = 30 - i * 2;
+        store64(o + i * 8, ((load8(b32 + bi) & 255) << 8) | (load8(b32 + bi + 1) & 255));
+    }
+}
+
+fn _u256_to_be32(o32: int, a: int) {
+    for (let i: int = 0; i < 16; i += 1) {
+        let v: int = load64(a + i * 8);
+        let bi: int = 30 - i * 2;
+        store8(o32 + bi,     (v >>> 8) & 255);
+        store8(o32 + bi + 1, v & 255);
+    }
+}
+
+fn _u256_mod_add(o: int, a: int, b: int, m: int) {
+    let t: int[16];
+    let c: int = 0;
+    for (let i: int = 0; i < 16; i += 1) {
+        let v: int = load64(a + i * 8) + load64(b + i * 8) + c;
+        t[i] = v & 0xFFFF; c = v >>> 16;
+    }
+    if (c != 0 || _u256_cmp(t, m) >= 0) {
+        let br: int = 0;
+        for (let i: int = 0; i < 16; i += 1) {
+            let d: int = t[i] - load64(m + i * 8) - br;
+            if (d < 0) { d += 65536; br = 1; } else { br = 0; }
+            t[i] = d;
+        }
+    }
+    _u256_copy(o, t);
+}
+
+fn _u256_mod_sub(o: int, a: int, b: int, m: int) {
+    let t: int[16];
+    let br: int = 0;
+    for (let i: int = 0; i < 16; i += 1) {
+        let d: int = load64(a + i * 8) - load64(b + i * 8) - br;
+        if (d < 0) { d += 65536; br = 1; } else { br = 0; }
+        t[i] = d;
+    }
+    if (br != 0) {
+        let c: int = 0;
+        for (let i: int = 0; i < 16; i += 1) {
+            let v: int = t[i] + load64(m + i * 8) + c;
+            t[i] = v & 0xFFFF; c = v >>> 16;
+        }
+    }
+    _u256_copy(o, t);
+}
+
+fn _u256_m0inv(m0: int) -> int {
+    let t: int = 1;
+    for (let i: int = 0; i < 4; i += 1) {
+        t = (t * (2 - ((m0 * t) & 0xFFFF))) & 0xFFFF;
+    }
+    return (0 - t) & 0xFFFF;
+}
+
+fn _u256_mont_mul(r: int, a: int, b: int, m: int, m0inv: int) {
+    let t: int[18];
+    for (let i: int = 0; i < 18; i += 1) { t[i] = 0; }
+    for (let i: int = 0; i < 16; i += 1) {
+        let ai: int = load64(a + i * 8);
+        let c: int = 0;
+        for (let j: int = 0; j < 16; j += 1) {
+            let v: int = t[j] + ai * load64(b + j * 8) + c;
+            t[j] = v & 0xFFFF; c = v >>> 16;
+        }
+        let v16: int = t[16] + c;
+        t[16] = v16 & 0xFFFF; t[17] = v16 >>> 16;
+
+        let q: int = (t[0] * m0inv) & 0xFFFF;
+        let u0: int = t[0] + q * load64(m + 0);
+        c = u0 >>> 16;
+        for (let j: int = 1; j < 16; j += 1) {
+            let v: int = t[j] + q * load64(m + j * 8) + c;
+            t[j - 1] = v & 0xFFFF; c = v >>> 16;
+        }
+        let u16: int = t[16] + c;
+        t[15] = u16 & 0xFFFF; c = u16 >>> 16;
+        t[16] = t[17] + c; t[17] = 0;
+    }
+    if (t[16] != 0 || _u256_cmp(t, m) >= 0) {
+        let br: int = 0;
+        for (let i: int = 0; i < 16; i += 1) {
+            let d: int = t[i] - load64(m + i * 8) - br;
+            if (d < 0) { d += 65536; br = 1; } else { br = 0; }
+            t[i] = d;
+        }
+    }
+    _u256_copy(r, t);
+}
+
+fn _u256_mont_r2(r2: int, m: int) {
+    _u256_zero(r2); store64(r2, 1);
+    for (let i: int = 0; i < 512; i += 1) { _u256_mod_add(r2, r2, r2, m); }
+}
+
+fn _u256_mont_inv(out: int, a_mont: int, m: int, m0inv: int, r2: int) {
+    let exp: int[16];
+    _u256_copy(exp, m);
+    exp[0] -= 2; // works for both P-256 p and n since LSB >= 2
+    let acc: int[16]; let one: int[16]; let tmp: int[16];
+    _u256_zero(one); one[0] = 1;
+    _u256_mont_mul(acc, one, r2, m, m0inv);
+    let bi: int = 255;
+    while (bi >= 0) {
+        _u256_mont_mul(acc, acc, acc, m, m0inv);
+        _u256_mont_mul(tmp, acc, a_mont, m, m0inv);
+        let bit: int = (exp[bi >>> 4] >>> (bi & 15)) & 1;
+        let mask: int = 0 - bit;
+        for (let k: int = 0; k < 16; k += 1) {
+            acc[k] = (acc[k] & (~mask)) | (tmp[k] & mask);
+        }
+        bi -= 1;
+    }
+    _u256_copy(out, acc);
+}
+
+// Jacobian P-256 doubling (all coords in Montgomery domain mod _P256_P, m0inv=1)
+fn _p256_pt_dbl(rx: int, ry: int, rz: int, x1: int, y1: int, z1: int) {
+    if (_u256_is_zero(z1) != 0 || _u256_is_zero(y1) != 0) {
+        _u256_zero(rx); _u256_zero(ry); _u256_zero(rz); return;
+    }
+    let delta: int[16]; let gamma: int[16]; let beta: int[16];
+    let alpha: int[16]; let t1: int[16]; let t2: int[16];
+    let nx: int[16]; let ny: int[16]; let nz: int[16];
+
+    _u256_mont_mul(delta, z1, z1, _P256_P, 1);
+    _u256_mont_mul(gamma, y1, y1, _P256_P, 1);
+    _u256_mont_mul(beta,  x1, gamma, _P256_P, 1);
+    _u256_mod_sub(t1, x1, delta, _P256_P);
+    _u256_mod_add(t2, x1, delta, _P256_P);
+    _u256_mont_mul(alpha, t1, t2, _P256_P, 1);
+    _u256_mod_add(t1, alpha, alpha, _P256_P);
+    _u256_mod_add(alpha, t1, alpha, _P256_P); // 3*(x1^2 - z1^4)
+
+    _u256_mod_add(t1, beta, beta, _P256_P); // 2*beta
+    _u256_mod_add(t1, t1, t1, _P256_P);     // 4*beta
+    _u256_mod_add(t2, t1, t1, _P256_P);     // 8*beta
+    _u256_mont_mul(nx, alpha, alpha, _P256_P, 1);
+    _u256_mod_sub(nx, nx, t2, _P256_P);
+
+    _u256_mod_add(nz, y1, z1, _P256_P);
+    _u256_mont_mul(nz, nz, nz, _P256_P, 1);
+    _u256_mod_sub(nz, nz, gamma, _P256_P);
+    _u256_mod_sub(nz, nz, delta, _P256_P);
+
+    _u256_mod_sub(t1, t1, nx, _P256_P); // 4*beta - X3
+    _u256_mont_mul(ny, alpha, t1, _P256_P, 1);
+    _u256_mont_mul(t2, gamma, gamma, _P256_P, 1);
+    _u256_mod_add(t2, t2, t2, _P256_P);
+    _u256_mod_add(t2, t2, t2, _P256_P);
+    _u256_mod_add(t2, t2, t2, _P256_P); // 8*gamma^2
+    _u256_mod_sub(ny, ny, t2, _P256_P);
+
+    _u256_copy(rx, nx); _u256_copy(ry, ny); _u256_copy(rz, nz);
+}
+
+// Jacobian P1 += affine P2 (x2, y2 in Montgomery domain mod _P256_P)
+fn _p256_pt_add_aff(rx: int, ry: int, rz: int, x2: int, y2: int, one_m: int) {
+    if (_u256_is_zero(rz) != 0) {
+        _u256_copy(rx, x2); _u256_copy(ry, y2); _u256_copy(rz, one_m); return;
+    }
+    let z1z1: int[16]; let u2: int[16]; let s2: int[16];
+    let h: int[16]; let r: int[16]; let hh: int[16]; let hhh: int[16]; let v: int[16];
+    _u256_mont_mul(z1z1, rz, rz, _P256_P, 1);
+    _u256_mont_mul(u2, x2, z1z1, _P256_P, 1);
+    _u256_mont_mul(s2, z1z1, rz, _P256_P, 1);
+    _u256_mont_mul(s2, y2, s2, _P256_P, 1);
+    _u256_mod_sub(h, u2, rx, _P256_P);
+    _u256_mod_sub(r, s2, ry, _P256_P);
+    if (_u256_is_zero(h) != 0) {
+        if (_u256_is_zero(r) != 0) {
+            _p256_pt_dbl(rx, ry, rz, rx, ry, rz);
+        } else {
+            _u256_zero(rx); _u256_zero(ry); _u256_zero(rz);
+        }
+        return;
+    }
+    _u256_mont_mul(hh, h, h, _P256_P, 1);
+    _u256_mont_mul(hhh, h, hh, _P256_P, 1);
+    _u256_mont_mul(v, rx, hh, _P256_P, 1);
+
+    let t1: int[16]; let nx: int[16]; let ny: int[16]; let nz: int[16];
+    _u256_mont_mul(nx, r, r, _P256_P, 1);
+    _u256_mod_sub(nx, nx, hhh, _P256_P);
+    _u256_mod_add(t1, v, v, _P256_P);
+    _u256_mod_sub(nx, nx, t1, _P256_P);
+
+    _u256_mod_sub(t1, v, nx, _P256_P);
+    _u256_mont_mul(ny, r, t1, _P256_P, 1);
+    _u256_mont_mul(t1, ry, hhh, _P256_P, 1);
+    _u256_mod_sub(ny, ny, t1, _P256_P);
+    _u256_mont_mul(nz, rz, h, _P256_P, 1);
+
+    _u256_copy(rx, nx); _u256_copy(ry, ny); _u256_copy(rz, nz);
+}
+
+fn _p256_scalarmult(ox: int, oy: int, px: int, py: int, k16: int, r2p: int) -> int {
+    let one: int[16]; let one_m: int[16];
+    _u256_zero(one); one[0] = 1;
+    _u256_mont_mul(one_m, one, r2p, _P256_P, 1);
+
+    let px_m: int[16]; let py_m: int[16];
+    _u256_mont_mul(px_m, px, r2p, _P256_P, 1);
+    _u256_mont_mul(py_m, py, r2p, _P256_P, 1);
+
+    let rx: int[16]; let ry: int[16]; let rz: int[16];
+    _u256_zero(rx); _u256_zero(ry); _u256_zero(rz);
+    let bi: int = 255;
+    while (bi >= 0) {
+        _p256_pt_dbl(rx, ry, rz, rx, ry, rz);
+        let bit: int = (load64(k16 + (bi >>> 4) * 8) >>> (bi & 15)) & 1;
+        if (bit != 0) { _p256_pt_add_aff(rx, ry, rz, px_m, py_m, one_m); }
+        bi -= 1;
+    }
+    if (_u256_is_zero(rz) != 0) { return -1; }
+    let zinv: int[16]; let zinv2: int[16]; let zinv3: int[16];
+    _u256_mont_inv(zinv, rz, _P256_P, 1, r2p);
+    _u256_mont_mul(zinv2, zinv, zinv, _P256_P, 1);
+    _u256_mont_mul(zinv3, zinv2, zinv, _P256_P, 1);
+    _u256_mont_mul(rx, rx, zinv2, _P256_P, 1);
+    _u256_mont_mul(ry, ry, zinv3, _P256_P, 1);
+    _u256_mont_mul(ox, rx, one, _P256_P, 1);
+    _u256_mont_mul(oy, ry, one, _P256_P, 1);
+    return 0;
+}
+
+fn _p256_on_curve(px: int, py: int, r2p: int) -> int {
+    if (_u256_cmp(px, _P256_P) >= 0 || _u256_cmp(py, _P256_P) >= 0) { return 0; }
+    if (_u256_is_zero(px) != 0 && _u256_is_zero(py) != 0) { return 0; }
+    let xm: int[16]; let ym: int[16]; let bm: int[16]; let one: int[16]; let tm3: int[16];
+    let lhs: int[16]; let rhs: int[16];
+    _u256_zero(one); one[0] = 1;
+    _u256_mont_mul(xm, px, r2p, _P256_P, 1);
+    _u256_mont_mul(ym, py, r2p, _P256_P, 1);
+    _u256_mont_mul(bm, _P256_B, r2p, _P256_P, 1);
+    _u256_mont_mul(lhs, ym, ym, _P256_P, 1);
+    _u256_mont_mul(rhs, xm, xm, _P256_P, 1);
+    _u256_mont_mul(rhs, rhs, xm, _P256_P, 1);
+    _u256_mod_add(tm3, xm, xm, _P256_P);
+    _u256_mod_add(tm3, tm3, xm, _P256_P);
+    _u256_mod_sub(rhs, rhs, tm3, _P256_P);
+    _u256_mod_add(rhs, rhs, bm, _P256_P);
+    return (_u256_cmp(lhs, rhs) == 0) ? 1 : 0;
+}
+
+// Compute ECDSA P-256 uncompressed public key: out_pub65[0]=0x04, [1..32]=X, [33..64]=Y
+fn p256_keygen(priv32: int, out_pub65: int) -> int {
+    if (priv32 == 0 || out_pub65 == 0) { return -1; }
+    let d: int[16]; _u256_from_be32(d, priv32);
+    if (_u256_is_zero(d) != 0 || _u256_cmp(d, _P256_N) >= 0) { mem_zero_secure(d, 128); return -1; }
+    let r2p: int[16]; _u256_mont_r2(r2p, _P256_P);
+    let ox: int[16]; let oy: int[16];
+    let rc: int = _p256_scalarmult(ox, oy, _P256_GX, _P256_GY, d, r2p);
+    mem_zero_secure(d, 128);
+    if (rc != 0) { return -1; }
+    store8(out_pub65, 4);
+    _u256_to_be32(out_pub65 + 1, ox);
+    _u256_to_be32(out_pub65 + 33, oy);
+    return 0;
+}
+
+fn _p256_rfc6979_step(k32: int, v32: int, extra: int, priv32: int, h1: int, has_priv: int) {
+    let msg: u8[97]; let mlen: int = 33;
+    mem_copy(msg, v32, 32);
+    store8(msg + 32, extra & 255);
+    if (has_priv != 0) {
+        mem_copy(msg + 33, priv32, 32);
+        mem_copy(msg + 65, h1, 32);
+        mlen = 97;
+    }
+    hmac_sha256(k32, 32, msg, mlen, k32);
+    hmac_sha256(k32, 32, v32, 32, v32);
+    mem_zero_secure(msg, 97);
+}
+
+// Sign 32-byte digest `msg_hash32` using P-256 `priv32`.
+// If `k32_or_0 != 0`, uses provided nonce; otherwise uses RFC 6979 HMAC-SHA256 deterministic nonce.
+// Writes 64-byte raw `(r || s)` into `out_sig64`. Returns 0 on success, -1 on error.
+fn p256_sign(priv32: int, msg_hash32: int, k32_or_0: int, out_sig64: int) -> int {
+    if (priv32 == 0 || msg_hash32 == 0 || out_sig64 == 0) { return -1; }
+    let d: int[16]; _u256_from_be32(d, priv32);
+    if (_u256_is_zero(d) != 0 || _u256_cmp(d, _P256_N) >= 0) { mem_zero_secure(d, 128); return -1; }
+
+    let z: int[16]; _u256_from_be32(z, msg_hash32);
+    if (_u256_cmp(z, _P256_N) >= 0) { _u256_mod_sub(z, z, _P256_N, _P256_N); }
+    let h1: u8[32]; _u256_to_be32(h1, z);
+
+    let r2p: int[16]; _u256_mont_r2(r2p, _P256_P);
+    let r2n: int[16]; _u256_mont_r2(r2n, _P256_N);
+    let n0inv: int = _u256_m0inv(_P256_N[0]);
+    let one: int[16]; _u256_zero(one); one[0] = 1;
+
+    let dr_k: u8[32]; let dr_v: u8[32];
+    mem_fill(dr_k, 32, 0); mem_fill(dr_v, 32, 1);
+    if (k32_or_0 == 0) {
+        _p256_rfc6979_step(dr_k, dr_v, 0, priv32, h1, 1);
+        _p256_rfc6979_step(dr_k, dr_v, 1, priv32, h1, 1);
+    }
+
+    let ok: int = 0;
+    let k: int[16]; let rx: int[16]; let ry: int[16]; let s: int[16];
+    let km: int[16]; let kinv: int[16]; let rm: int[16]; let dm: int[16]; let zm: int[16];
+    _u256_mont_mul(dm, d, r2n, _P256_N, n0inv);
+    _u256_mont_mul(zm, z, r2n, _P256_N, n0inv);
+
+    for (let attempt: int = 0; attempt < 32; attempt += 1) {
+        if (k32_or_0 != 0) {
+            if (attempt > 0) { break; }
+            _u256_from_be32(k, k32_or_0);
+        } else {
+            hmac_sha256(dr_k, 32, dr_v, 32, dr_v);
+            _u256_from_be32(k, dr_v);
+        }
+        if (_u256_is_zero(k) != 0 || _u256_cmp(k, _P256_N) >= 0) {
+            if (k32_or_0 == 0) { _p256_rfc6979_step(dr_k, dr_v, 0, priv32, h1, 0); }
+            continue;
+        }
+        if (_p256_scalarmult(rx, ry, _P256_GX, _P256_GY, k, r2p) != 0) {
+            if (k32_or_0 == 0) { _p256_rfc6979_step(dr_k, dr_v, 0, priv32, h1, 0); }
+            continue;
+        }
+        if (_u256_cmp(rx, _P256_N) >= 0) { _u256_mod_sub(rx, rx, _P256_N, _P256_N); }
+        if (_u256_is_zero(rx) != 0) {
+            if (k32_or_0 == 0) { _p256_rfc6979_step(dr_k, dr_v, 0, priv32, h1, 0); }
+            continue;
+        }
+        _u256_mont_mul(km, k, r2n, _P256_N, n0inv);
+        _u256_mont_inv(kinv, km, _P256_N, n0inv, r2n);
+        _u256_mont_mul(rm, rx, r2n, _P256_N, n0inv);
+        _u256_mont_mul(s, rm, dm, _P256_N, n0inv);
+        _u256_mod_add(s, zm, s, _P256_N);
+        _u256_mont_mul(s, kinv, s, _P256_N, n0inv);
+        _u256_mont_mul(s, s, one, _P256_N, n0inv);
+        if (_u256_is_zero(s) == 0) { ok = 1; break; }
+        if (k32_or_0 == 0) { _p256_rfc6979_step(dr_k, dr_v, 0, priv32, h1, 0); }
+    }
+    if (ok != 0) {
+        _u256_to_be32(out_sig64, rx);
+        _u256_to_be32(out_sig64 + 32, s);
+    }
+    mem_zero_secure(d, 128); mem_zero_secure(k, 128);
+    mem_zero_secure(km, 128); mem_zero_secure(kinv, 128); mem_zero_secure(dm, 128);
+    mem_zero_secure(dr_k, 32); mem_zero_secure(dr_v, 32);
+    return ok != 0 ? 0 : -1;
+}
+
+// Verify P-256 signature `sig64` (r||s) over `msg_hash32` against uncompressed `pub65`.
+// Returns 1 if valid, 0 otherwise.
+fn p256_verify(pub65: int, msg_hash32: int, sig64: int) -> int {
+    if (pub65 == 0 || msg_hash32 == 0 || sig64 == 0) { return 0; }
+    if ((load8(pub65) & 255) != 4) { return 0; }
+    let qx: int[16]; let qy: int[16];
+    _u256_from_be32(qx, pub65 + 1);
+    _u256_from_be32(qy, pub65 + 33);
+    let r2p: int[16]; _u256_mont_r2(r2p, _P256_P);
+    if (_p256_on_curve(qx, qy, r2p) == 0) { return 0; }
+
+    let r: int[16]; let s: int[16];
+    _u256_from_be32(r, sig64);
+    _u256_from_be32(s, sig64 + 32);
+    if (_u256_is_zero(r) != 0 || _u256_cmp(r, _P256_N) >= 0) { return 0; }
+    if (_u256_is_zero(s) != 0 || _u256_cmp(s, _P256_N) >= 0) { return 0; }
+
+    let z: int[16]; _u256_from_be32(z, msg_hash32);
+    if (_u256_cmp(z, _P256_N) >= 0) { _u256_mod_sub(z, z, _P256_N, _P256_N); }
+
+    let r2n: int[16]; _u256_mont_r2(r2n, _P256_N);
+    let n0inv: int = _u256_m0inv(_P256_N[0]);
+    let one: int[16]; _u256_zero(one); one[0] = 1;
+    let one_pm: int[16]; _u256_mont_mul(one_pm, one, r2p, _P256_P, 1);
+
+    let sm: int[16]; let w: int[16]; let zm: int[16]; let rm: int[16];
+    let u1: int[16]; let u2: int[16];
+    _u256_mont_mul(sm, s, r2n, _P256_N, n0inv);
+    _u256_mont_inv(w, sm, _P256_N, n0inv, r2n);
+    _u256_mont_mul(zm, z, r2n, _P256_N, n0inv);
+    _u256_mont_mul(rm, r, r2n, _P256_N, n0inv);
+    _u256_mont_mul(u1, zm, w, _P256_N, n0inv);
+    _u256_mont_mul(u1, u1, one, _P256_N, n0inv);
+    _u256_mont_mul(u2, rm, w, _P256_N, n0inv);
+    _u256_mont_mul(u2, u2, one, _P256_N, n0inv);
+
+    let gx_m: int[16]; let gy_m: int[16]; let qx_m: int[16]; let qy_m: int[16];
+    _u256_mont_mul(gx_m, _P256_GX, r2p, _P256_P, 1);
+    _u256_mont_mul(gy_m, _P256_GY, r2p, _P256_P, 1);
+    _u256_mont_mul(qx_m, qx, r2p, _P256_P, 1);
+    _u256_mont_mul(qy_m, qy, r2p, _P256_P, 1);
+
+    let px: int[16]; let py: int[16]; let pz: int[16];
+    _u256_zero(px); _u256_zero(py); _u256_zero(pz);
+    let bi: int = 255;
+    while (bi >= 0) {
+        _p256_pt_dbl(px, py, pz, px, py, pz);
+        let b1: int = (u1[bi >>> 4] >>> (bi & 15)) & 1;
+        let b2: int = (u2[bi >>> 4] >>> (bi & 15)) & 1;
+        if (b1 != 0) { _p256_pt_add_aff(px, py, pz, gx_m, gy_m, one_pm); }
+        if (b2 != 0) { _p256_pt_add_aff(px, py, pz, qx_m, qy_m, one_pm); }
+        bi -= 1;
+    }
+    if (_u256_is_zero(pz) != 0) { return 0; }
+    let zinv: int[16]; let zinv2: int[16]; let vx: int[16];
+    _u256_mont_inv(zinv, pz, _P256_P, 1, r2p);
+    _u256_mont_mul(zinv2, zinv, zinv, _P256_P, 1);
+    _u256_mont_mul(vx, px, zinv2, _P256_P, 1);
+    _u256_mont_mul(vx, vx, one, _P256_P, 1);
+    if (_u256_cmp(vx, _P256_N) >= 0) { _u256_mod_sub(vx, vx, _P256_N, _P256_N); }
+    return (_u256_cmp(vx, r) == 0) ? 1 : 0;
+}
+
+fn _p256_der_put_len(buf: int, pos: int, cap: int, l: int) -> int {
+    if (l < 128) {
+        if (pos + 1 > cap) { return -1; }
+        store8(buf + pos, l); return pos + 1;
+    } else if (l < 256) {
+        if (pos + 2 > cap) { return -1; }
+        store8(buf + pos, 0x81); store8(buf + pos + 1, l); return pos + 2;
+    } else {
+        if (pos + 3 > cap) { return -1; }
+        store8(buf + pos, 0x82); store8(buf + pos + 1, (l >>> 8) & 255); store8(buf + pos + 2, l & 255);
+        return pos + 3;
+    }
+}
+
+fn _p256_der_wrap(buf: int, cap: int, tag: int, body: int, blen: int) -> int {
+    if (cap < 4 + blen) { return -1; }
+    store8(buf, tag);
+    let lp: int = _p256_der_put_len(buf, 1, cap, blen);
+    if (lp < 0 || lp + blen > cap) { return -1; }
+    if (blen > 0) { mem_copy(buf + lp, body, blen); }
+    return lp + blen;
+}
+
+fn _p256_der_int_u256(buf: int, cap: int, val32: int) -> int {
+    let i: int = 0;
+    while (i < 31 && (load8(val32 + i) & 255) == 0) { i += 1; }
+    let pad0: int = ((load8(val32 + i) & 0x80) != 0) ? 1 : 0;
+    let dlen: int = 32 - i;
+    if (cap < 2 + pad0 + dlen) { return -1; }
+    store8(buf, 0x02);
+    store8(buf + 1, pad0 + dlen);
+    let p: int = 2;
+    if (pad0 != 0) { store8(buf + p, 0); p += 1; }
+    mem_copy(buf + p, val32 + i, dlen);
+    return p + dlen;
+}
+
+const _P256_X509_ALG: int[12] = [0x30,0x0A, 0x06,0x08, 0x2A,0x86,0x48,0xCE,0x3D,0x04,0x03,0x02];
+const _P256_SPKI_HDR: int[26] = [
+    0x30,0x59, 0x30,0x13, 0x06,0x07, 0x2A,0x86,0x48,0xCE,0x3D,0x02,0x01,
+    0x06,0x08, 0x2A,0x86,0x48,0xCE,0x3D,0x03,0x01,0x07, 0x03,0x42,0x00
+];
+
+// Build a self-signed X.509 v3 DER certificate for P-256 `(priv32, pub65)` with Subject=Issuer CN.
+// Returns total DER length (>0) or -1 on error.
+fn p256_x509_self_signed(priv32: int, pub65: int, cn_str: int, out_der: int, out_cap: int) -> int {
+    if (priv32 == 0 || pub65 == 0 || cn_str == 0 || out_der == 0 || out_cap < 512) { return -1; }
+    if ((load8(pub65) & 255) != 4) { return -1; }
+    let cn_len: int = str_len(cn_str);
+    if (cn_len <= 0 || cn_len > 64) { return -1; }
+
+    // RDNs: Name = SEQ { SET { SEQ { OID 2.5.4.3 (CN), UTF8String cn } } }
+    let atv: u8[80];
+    store8(atv + 0, 0x06); store8(atv + 1, 0x03); store8(atv + 2, 0x55); store8(atv + 3, 0x04); store8(atv + 4, 0x03);
+    store8(atv + 5, 0x0C); store8(atv + 6, cn_len);
+    mem_copy(atv + 7, cn_str, cn_len);
+    let atv_seq: u8[88]; let as_len: int = _p256_der_wrap(atv_seq, 88, 0x30, atv, 7 + cn_len);
+    let rdn_set: u8[92]; let rs_len: int = _p256_der_wrap(rdn_set, 92, 0x31, atv_seq, as_len);
+    let name_buf: u8[96]; let name_len: int = _p256_der_wrap(name_buf, 96, 0x30, rdn_set, rs_len);
+    if (name_len < 0) { return -1; }
+
+    // ECDSA with SHA-256 AlgId: SEQ { OID 1.2.840.10045.4.3.2 }
+    let alg: u8[12];
+    for (let i: int = 0; i < 12; i += 1) { store8(alg + i, _P256_X509_ALG[i]); }
+
+    // Validity: 2025-01-01 .. 2049-12-31
+    let val_b: u8[32];
+    store8(val_b + 0, 0x30); store8(val_b + 1, 0x1E);
+    store8(val_b + 2, 0x17); store8(val_b + 3, 13);
+    mem_copy(val_b + 4, str_addr("250101000000Z"), 13);
+    store8(val_b + 17, 0x17); store8(val_b + 18, 13);
+    mem_copy(val_b + 19, str_addr("491231235959Z"), 13);
+
+    // SPKI: SEQ { SEQ { id-ecPublicKey, secp256r1 }, BIT STRING (0x00 || pub65) }
+    let spki: u8[91];
+    for (let i: int = 0; i < 26; i += 1) { store8(spki + i, _P256_SPKI_HDR[i]); }
+    mem_copy(spki + 26, pub65, 65);
+
+    // Assemble TBSCertificate body
+    let tbs_body: u8[400]; let tp: int = 0;
+    // [0] Version v3 (2)
+    store8(tbs_body + 0, 0xA0); store8(tbs_body + 1, 0x03);
+    store8(tbs_body + 2, 0x02); store8(tbs_body + 3, 0x01); store8(tbs_body + 4, 0x02);
+    tp = 5;
+    // Serial from SHA-256(pub65)[0..7] with high bit cleared (positive non-zero)
+    let pk_dig: u8[32]; sha256(pub65, 65, pk_dig);
+    store8(tbs_body + tp, 0x02); store8(tbs_body + tp + 1, 8);
+    store8(tbs_body + tp + 2, (load8(pk_dig) & 0x7F) | 0x01);
+    for (let i: int = 1; i < 8; i += 1) { store8(tbs_body + tp + 2 + i, load8(pk_dig + i)); }
+    tp += 10;
+    mem_copy(tbs_body + tp, alg, 12); tp += 12;
+    mem_copy(tbs_body + tp, name_buf, name_len); tp += name_len;
+    mem_copy(tbs_body + tp, val_b, 32); tp += 32;
+    mem_copy(tbs_body + tp, name_buf, name_len); tp += name_len;
+    mem_copy(tbs_body + tp, spki, 91); tp += 91;
+
+    let tbs: u8[416];
+    let tbs_len: int = _p256_der_wrap(tbs, 416, 0x30, tbs_body, tp);
+    if (tbs_len < 0) { return -1; }
+
+    let tbs_hash: u8[32]; sha256(tbs, tbs_len, tbs_hash);
+    let sig64: u8[64];
+    if (p256_sign(priv32, tbs_hash, 0, sig64) != 0) { return -1; }
+
+    let der_ints: u8[72];
+    let r_len: int = _p256_der_int_u256(der_ints, 36, sig64);
+    let s_len: int = _p256_der_int_u256(der_ints + r_len, 72 - r_len, sig64 + 32);
+    if (r_len < 0 || s_len < 0) { return -1; }
+    let der_sig: u8[76];
+    let dsig_len: int = _p256_der_wrap(der_sig, 76, 0x30, der_ints, r_len + s_len);
+    if (dsig_len < 0) { return -1; }
+
+    let sig_bit: u8[80];
+    store8(sig_bit, 0x03); store8(sig_bit + 1, 1 + dsig_len); store8(sig_bit + 2, 0x00);
+    mem_copy(sig_bit + 3, der_sig, dsig_len);
+
+    let full_body: u8[512];
+    mem_copy(full_body, tbs, tbs_len);
+    mem_copy(full_body + tbs_len, alg, 12);
+    mem_copy(full_body + tbs_len + 12, sig_bit, 3 + dsig_len);
+    return _p256_der_wrap(out_der, out_cap, 0x30, full_body, tbs_len + 12 + 3 + dsig_len);
 }

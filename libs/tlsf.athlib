@@ -142,8 +142,8 @@ fn tlsf_init(base: int, cap: int) -> int {
     let guard: int = (ms <= 262144) ? 4096 : 65536;
     let lim: int = ms - guard;
     let t: int = (base + 15) & (-16);
-    let end_raw: int = base + cap;
-    if (end_raw > lim) { end_raw = lim; }
+    if (t >= lim) { return 0; }
+    let end_raw: int = (cap > lim - base) ? lim : (base + cap);
     let aend: int = (end_raw & (-16)) - 16; // 16B sentinel epilogue block
     let astart: int = t + TLSF_HDR_BYTES;
     let pool_sz: int = aend - astart;
@@ -321,6 +321,7 @@ fn tlsf_free(t: int, ptr: int) -> int {
 fn tlsf_realloc(t: int, ptr: int, new_size: int) -> int {
     if (ptr == 0) { return tlsf_alloc(t, new_size); }
     if (new_size <= 0) { tlsf_free(t, ptr); return 0; }
+    if (new_size > 0x7FFFFFFFFFFF0000) { return 0; }
     if (t <= 0 || load64(t) != TLSF_MAGIC) { return 0; }
     let astart: int = load64(t + 8);
     let aend: int   = load64(t + 16);
@@ -341,7 +342,7 @@ fn tlsf_realloc(t: int, ptr: int, new_size: int) -> int {
         let nhdr: int = load64(nxt + 0);
         if ((nhdr & _TLSF_FREE_BIT) != 0) {
             let nbsz: int = _tlsf_blk_size(nhdr);
-            if (old_bsz + nbsz >= need) {
+            if (nbsz >= TLSF_MIN_BLK && nbsz <= aend - nxt && nhdr == _tlsf_pack_hdr(t, nxt, nbsz, nhdr & 3) && old_bsz + nbsz >= need) {
                 _tlsf_remove_free(t, nxt, nbsz);
                 let tot: int = old_bsz + nbsz;
                 let rem: int = tot - need;

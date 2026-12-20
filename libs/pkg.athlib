@@ -14,6 +14,13 @@
 // Built 100% in pure Atherium using core file_*/dir_*/fd_*/proc_run builtins (zero C libs,
 // zero compiler bloat). Requires --allow-io (and --allow-exec for optional tool invocation).
 
+use alloc;
+use deflate;
+use crypto_ext;
+use elf;
+use archive;
+use android_pkg;
+
 const PKG_OK:             int = 0;
 const PKG_ERR_ARGS:       int = -1;
 const PKG_ERR_IO:         int = -2;
@@ -85,14 +92,14 @@ fn pkg_sb_append_sh_sq(base: int, pos: int, cap: int, s: int) -> int {
     for (let i: int = 0; i < slen; i += 1) {
         let ch: int = load8(s + i) & 255;
         if (ch == 39) {
-            if (cur + 4 > cap) { return -1; }
+            if (cur + 8 > cap) { return -1; }
             store8(base + 2 + cur + 0, 39);
             store8(base + 2 + cur + 1, 92);
             store8(base + 2 + cur + 2, 39);
             store8(base + 2 + cur + 3, 39);
             cur += 4;
         } else {
-            if (cur + 1 > cap) { return -1; }
+            if (cur + 5 > cap) { return -1; }
             store8(base + 2 + cur, ch);
             cur += 1;
         }
@@ -133,10 +140,29 @@ fn pkg_sb_str(base: int) -> str {
 }
 
 fn pkg_mkdir_p(path: str) -> int {
-    let r: int = dir_make(path);
-    if (r == -100) {
-        return PKG_ERR_SANDBOX;
+    if (path == 0) { return PKG_ERR_ARGS; }
+    let plen: int = str_len(path);
+    if (plen <= 0 || plen >= 1020) {
+        let r0: int = dir_make(path);
+        return (r0 == -100) ? PKG_ERR_SANDBOX : 0;
     }
+    let tmp: u8[1032];
+    pkg_sb_reset(tmp);
+    let pos: int = pkg_sb_append_str(tmp, 0, 1028, path);
+    if (pos <= 0) { return PKG_ERR_ARGS; }
+    for (let i: int = 1; i < pos; i += 1) {
+        if ((load8(tmp + 2 + i) & 255) == 47) {
+            store16(tmp, i);
+            store8(tmp + 2 + i, 0);
+            let r: int = dir_make(pkg_sb_str(tmp));
+            if (r == -100) { return PKG_ERR_SANDBOX; }
+            store8(tmp + 2 + i, 47);
+        }
+    }
+    store16(tmp, pos);
+    store8(tmp + 2 + pos, 0);
+    let rf: int = dir_make(pkg_sb_str(tmp));
+    if (rf == -100) { return PKG_ERR_SANDBOX; }
     return 0;
 }
 
@@ -775,6 +801,44 @@ fn pkg_build_macos_app(spec: *PkgSpec) -> int {
 // ---------------------------------------------------------------------------
 // 4. Windows Portable / .exe Distribution Bundle Generator
 // ---------------------------------------------------------------------------
+fn _pkg_append_win_ver(base: int, pos: int, cap: int, ver: str) -> int {
+    let p: int[4]; p[0] = 0; p[1] = 0; p[2] = 0; p[3] = 0;
+    if (ver != 0) {
+        let vp: int = str_addr(ver);
+        let n: int = str_len(ver);
+        let idx: int = 0;
+        let cur: int = 0;
+        let saw_d: int = 0;
+        for (let i: int = 0; i < n && idx < 4; i += 1) {
+            let c: int = load8(vp + i) & 255;
+            if (c >= 48 && c <= 57) {
+                cur = cur * 10 + (c - 48);
+                if (cur > 65535) { cur = 65535; }
+                saw_d = 1;
+            } else if (c == 46) {
+                p[idx] = cur; idx += 1; cur = 0; saw_d = 0;
+            }
+        }
+        if (saw_d != 0 && idx < 4) { p[idx] = cur; }
+    }
+    let out_p: int = pos;
+    let tmp: u8[32];
+    for (let k: int = 0; k < 4; k += 1) {
+        if (k > 0) { out_p = pkg_sb_append_str(base, out_p, cap, "."); }
+        let v: int = p[k];
+        if (v == 0) { out_p = pkg_sb_append_str(base, out_p, cap, "0"); }
+        else {
+            let d: int = 0;
+            while (v > 0 && d < 12) { store8(tmp + d, 48 + (v % 10)); v = v / 10; d += 1; }
+            for (let ri: int = d - 1; ri >= 0; ri -= 1) {
+                let chb: u8[1]; store8(chb, load8(tmp + ri));
+                out_p = pkg_sb_append_bytes(base, out_p, cap, chb, 1);
+            }
+        }
+    }
+    return out_p;
+}
+
 fn pkg_build_win_bundle(spec: *PkgSpec) -> int {
     if (pkg_validate_spec(spec) == 0) {
         return PKG_ERR_ARGS;
@@ -810,8 +874,8 @@ fn pkg_build_win_bundle(spec: *PkgSpec) -> int {
 
     let t: int = pkg_sb_reset(txt);
     t = pkg_sb_append_str(txt, t, 4096, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n  <assemblyIdentity version=\"");
-    t = pkg_sb_append_str(txt, t, 4096, spec.version);
-    t = pkg_sb_append_str(txt, t, 4096, ".0\" processorArchitecture=\"amd64\" name=\"");
+    t = _pkg_append_win_ver(txt, t, 4096, spec.version);
+    t = pkg_sb_append_str(txt, t, 4096, "\" processorArchitecture=\"amd64\" name=\"");
     t = pkg_sb_append_str(txt, t, 4096, spec.app_id);
     t = pkg_sb_append_str(txt, t, 4096, "\" type=\"win32\"/>\n  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\">\n    <windowsSettings>\n      <dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true/pm</dpiAware>\n      <dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">PerMonitorV2</dpiAwareness>\n      <longPathAware xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">true</longPathAware>\n    </windowsSettings>\n  </application>\n</assembly>\n");
     if (pkg_write_text(mpath, txt, t) != 0) { return PKG_ERR_IO; }
@@ -1262,4 +1326,415 @@ fn pkg_build_all_targets(spec: *PkgSpec) -> int {
     let mask: int = pkg_build_all(spec);
     if (pkg_build_android_apk(spec) == 0) { mask = mask | PKG_MASK_ANDROID; }
     return mask;
+}
+
+// ---------------------------------------------------------------------------
+// 6. Production Packagers (APK v2 + Deb + Web PWA + MSIX)
+// ---------------------------------------------------------------------------
+
+fn _pkg_gzip_buf(src: int, slen: int, out: int, cap: int) -> int {
+    if (out == 0 || slen < 0 || cap < 24 || (slen > 0 && src == 0)) { return -1; }
+    // RFC 1952 10-byte GZIP header
+    store8(out + 0, 0x1F); store8(out + 1, 0x8B); store8(out + 2, 0x08);
+    store8(out + 3, 0);
+    store32(out + 4, 0);
+    store8(out + 8, 0); store8(out + 9, 3); // OS=Unix
+    let csz: int = deflate_compress(src, slen, out + 10, cap - 18, 6);
+    if (csz < 0 || 10 + csz + 8 > cap) { return -1; }
+    let crc: int = deflate_crc32(src, slen);
+    let tr: int = out + 10 + csz;
+    store8(tr + 0, crc & 255); store8(tr + 1, (crc >>> 8) & 255);
+    store8(tr + 2, (crc >>> 16) & 255); store8(tr + 3, (crc >>> 24) & 255);
+    let isz: int = slen & 0xFFFFFFFF;
+    store8(tr + 4, isz & 255); store8(tr + 5, (isz >>> 8) & 255);
+    store8(tr + 6, (isz >>> 16) & 255); store8(tr + 7, (isz >>> 24) & 255);
+    return 10 + csz + 8;
+}
+
+fn _pkg_read_to_buf(path: str, buf: int, cap: int) -> int {
+    let fsz: int = file_size(path);
+    if (fsz <= 0 || fsz > cap) { return -1; }
+    let got: int = file_read(path, buf, fsz);
+    return (got <= 0) ? -1 : got;
+}
+
+fn _pkg_mzip_add(zbuf: int, zpos_ptr: int, zcap: int,
+                 cdbuf: int, cdpos_ptr: int, cdcap: int, cnt_ptr: int,
+                 name: str, data: int, size: int, compress: int, align_bytes: int, unix_mode: int) -> int {
+    if (name == 0 || size < 0) { return -1; }
+    let nlen: int = str_len(name);
+    let zp: int = load64(zpos_ptr);
+    let cdp: int = load64(cdpos_ptr);
+    let crc: int = (size > 0 && data != 0) ? deflate_crc32(data, size) : 0;
+
+    let method: int = 0;
+    let extra_len: int = 0;
+    if (compress == 0 && align_bytes > 1) {
+        let rem: int = (zp + 30 + nlen) % align_bytes;
+        if (rem != 0) { extra_len = align_bytes - rem; }
+    }
+    let comp_sz: int = size;
+    if (zp + 30 + nlen + extra_len + size + 128 > zcap || cdp + 46 + nlen > cdcap) { return -1; }
+    let lf: int = zbuf + zp;
+    mem_fill(lf, 30, 0);
+    if (compress != 0 && size > 0 && data != 0) {
+        let dz: int = deflate_compress(data, size, lf + 30 + nlen, size + 64, 6);
+        if (dz > 0 && dz < size) {
+            method = 8;
+            comp_sz = dz;
+        }
+    }
+    if (method == 0) {
+        if (extra_len > 0) { mem_fill(lf + 30 + nlen, extra_len, 0); }
+        if (size > 0 && data != 0) { mem_copy(lf + 30 + nlen + extra_len, data, size); }
+    } else {
+        extra_len = 0;
+    }
+    _ap_w32(lf + 0,  0x04034B50);
+    _ap_w16(lf + 4,  20);
+    _ap_w16(lf + 8,  method);
+    _ap_w32(lf + 14, crc);
+    _ap_w32(lf + 18, comp_sz);
+    _ap_w32(lf + 22, size);
+    _ap_w16(lf + 26, nlen);
+    _ap_w16(lf + 28, extra_len);
+    mem_copy(lf + 30, name, nlen);
+    store64(zpos_ptr, zp + 30 + nlen + extra_len + comp_sz);
+
+    let cd: int = cdbuf + cdp;
+    mem_fill(cd, 46, 0);
+    _ap_w32(cd + 0,  0x02014B50);
+    _ap_w16(cd + 4,  (unix_mode > 0) ? 0x031E : 20);
+    _ap_w16(cd + 6,  20);
+    _ap_w16(cd + 10, method);
+    _ap_w32(cd + 16, crc);
+    _ap_w32(cd + 20, comp_sz);
+    _ap_w32(cd + 24, size);
+    _ap_w16(cd + 28, nlen);
+    if (unix_mode > 0) { _ap_w32(cd + 38, ((unix_mode & 0xFFFF) | 0x8000) << 16); }
+    _ap_w32(cd + 42, zp);
+    mem_copy(cd + 46, name, nlen);
+    store64(cdpos_ptr, cdp + 46 + nlen);
+    store64(cnt_ptr, load64(cnt_ptr) + 1);
+    return 0;
+}
+
+// Build APK Signature Scheme v2 signed `<out_dir>/<name>-v2.apk` containing:
+//   - Binary AXML AndroidManifest.xml, binary resources.arsc, Dalvik classes.dex
+//   - 16 KiB-aligned ET_DYN `.so` (wraps raw payload if bin_path is not already ELF)
+//   - 4096-aligned `APK Sig Block 42` signed with ECDSA P-256 `(priv32, pub65)` + X.509 cert.
+fn pkg_build_android_apk_v2(spec: *PkgSpec, priv32: int, pub65: int) -> int {
+    if (pkg_validate_spec(spec) == 0 || priv32 == 0 || pub65 == 0) { return PKG_ERR_ARGS; }
+    if (spec.scratch_cap < 131072) { return PKG_ERR_ARGS; }
+    if (pkg_mkdir_p(spec.out_dir) != 0) { return PKG_ERR_SANDBOX; }
+
+    let p1: int = spec.scratch;
+    let p2: int = spec.scratch + 2048;
+    let cd_buf: int = spec.scratch + 4096; // 4096B CD
+    let work: int = spec.scratch + 8192;
+    let work_cap: int = spec.scratch_cap - 8192;
+    let third: int = work_cap / 3;
+    let zbuf: int = work + third;          // unsigned ZIP buffer
+    let sbuf: int = work + third * 2;      // signed APK output (or raw bin staging)
+
+    let bin_sz: int = _pkg_read_to_buf(spec.bin_path, work, third);
+    if (bin_sz <= 0) { return PKG_ERR_IO; }
+
+    let so_ptr: int = work;
+    let so_sz: int = bin_sz;
+    let abi_str: str = "x86_64";
+    if (elf64_valid(work, bin_sz) != 0) {
+        if (elf64_machine(work, bin_sz) == ELF_EM_AARCH64) { abi_str = "arm64-v8a"; }
+    } else {
+        so_sz = elf64_build_shared_so(sbuf, third, work, bin_sz, 0, 0, ELF_EM_X86_64, str_addr("ANativeActivity_onCreate"));
+        if (so_sz < 0) { return PKG_ERR_IO; }
+        so_ptr = sbuf;
+    }
+
+    let axml: u8[2048];
+    let axml_sz: int = axml_build_manifest(spec.app_id, 1, spec.version, 24, 34, spec.name, 1, axml, 2048);
+    let arsc: u8[2048];
+    let arsc_sz: int = arsc_build_minimal(spec.app_id, spec.name, arsc, 2048);
+    let dex: u8[1024];
+    let dex_sz: int = dex_build_minimal("Lorg/atherium/MainActivity;", dex, 1024);
+    if (axml_sz < 0 || arsc_sz < 0 || dex_sz < 0) { return PKG_ERR_ARGS; }
+
+    let zpos: int[1]; zpos[0] = 0;
+    let cdpos: int[1]; cdpos[0] = 0;
+    let cnt: int[1]; cnt[0] = 0;
+
+    if (_pkg_mzip_add(zbuf, zpos, third, cd_buf, cdpos, 4096, cnt, "AndroidManifest.xml", axml, axml_sz, 1, 0, 420) != 0) { return PKG_ERR_ARGS; }
+    if (_pkg_mzip_add(zbuf, zpos, third, cd_buf, cdpos, 4096, cnt, "resources.arsc", arsc, arsc_sz, 0, 4, 420) != 0) { return PKG_ERR_ARGS; }
+    if (_pkg_mzip_add(zbuf, zpos, third, cd_buf, cdpos, 4096, cnt, "classes.dex", dex, dex_sz, 1, 0, 420) != 0) { return PKG_ERR_ARGS; }
+
+    let sp: int = pkg_sb_reset(p1);
+    sp = pkg_sb_append_str(p1, sp, 2048, "lib/");
+    sp = pkg_sb_append_str(p1, sp, 2048, abi_str);
+    sp = pkg_sb_append_str(p1, sp, 2048, "/lib");
+    sp = pkg_sb_append_str(p1, sp, 2048, spec.name);
+    sp = pkg_sb_append_str(p1, sp, 2048, ".so");
+    if (sp < 0 || _pkg_mzip_add(zbuf, zpos, third, cd_buf, cdpos, 4096, cnt, pkg_sb_str(p1), so_ptr, so_sz, 0, 16384, 493) != 0) {
+        return PKG_ERR_ARGS;
+    }
+
+    let zp: int = zpos[0]; let cdp: int = cdpos[0]; let ecnt: int = cnt[0];
+    if (zp + cdp + 22 > third) { return PKG_ERR_ARGS; }
+    mem_copy(zbuf + zp, cd_buf, cdp);
+    let eocd: int = zbuf + zp + cdp;
+    mem_fill(eocd, 22, 0);
+    _ap_w32(eocd + 0, 0x06054B50);
+    _ap_w16(eocd + 8, ecnt); _ap_w16(eocd + 10, ecnt);
+    _ap_w32(eocd + 12, cdp); _ap_w32(eocd + 16, zp);
+    let raw_zip_len: int = zp + cdp + 22;
+
+    // Sign into [work .. work + 2*third] when sbuf isn't big enough, wait: copy raw_zip into work first so sbuf..end has 2*third space!
+    mem_copy(work, zbuf, raw_zip_len);
+    let signed_len: int = apk_v2_sign_zip(work, raw_zip_len, priv32, pub65, spec.app_id, work + raw_zip_len, work_cap - raw_zip_len);
+    if (signed_len <= 0) { return PKG_ERR_IO; }
+
+    let ap: int = pkg_sb_reset(p2);
+    ap = pkg_sb_append_str(p2, ap, 2048, spec.out_dir);
+    ap = pkg_sb_append_str(p2, ap, 2048, "/");
+    ap = pkg_sb_append_str(p2, ap, 2048, spec.name);
+    ap = pkg_sb_append_str(p2, ap, 2048, "-v2.apk");
+    if (ap < 0) { return PKG_ERR_ARGS; }
+    let wr: int = file_write(pkg_sb_str(p2), work + raw_zip_len, signed_len, 0);
+    return (wr < 0) ? PKG_ERR_IO : PKG_OK;
+}
+
+fn _pkg_tar_oct(dst: int, w: int, val: int) {
+    let i: int = w - 2; let x: int = val;
+    store8(dst + w - 1, 0);
+    while (i >= 0) { store8(dst + i, 48 + (x & 7)); x = x >>> 3; i -= 1; }
+}
+
+fn _pkg_tar_add(buf: int, pos: int, cap: int, name: str, typeflag: int, data: int, size: int, mode: int) -> int {
+    let nlen: int = str_len(name);
+    if (nlen <= 0 || nlen > 99 || size < 0) { return -1; }
+    let padded: int = (size + 511) & (-512);
+    if (pos + 512 + padded > cap) { return -1; }
+    let hdr: int = buf + pos;
+    mem_fill(hdr, 512, 0);
+    mem_copy(hdr, name, nlen);
+    _pkg_tar_oct(hdr + 100, 8, mode);
+    _pkg_tar_oct(hdr + 108, 8, 0); _pkg_tar_oct(hdr + 116, 8, 0);
+    _pkg_tar_oct(hdr + 124, 12, size); _pkg_tar_oct(hdr + 136, 12, 0);
+    mem_fill(hdr + 148, 8, 32);
+    store8(hdr + 156, typeflag);
+    store8(hdr+257,117); store8(hdr+258,115); store8(hdr+259,116); store8(hdr+260,97); store8(hdr+261,114); store8(hdr+262,0);
+    store8(hdr+263,48); store8(hdr+264,48);
+    let ck: int = 0;
+    for (let i: int = 0; i < 512; i += 1) { ck += (load8(hdr + i) & 255); }
+    _pkg_tar_oct(hdr + 148, 7, ck); store8(hdr + 155, 32);
+    if (size > 0 && data != 0) { mem_copy(hdr + 512, data, size); }
+    if (padded > size) { mem_fill(hdr + 512 + size, padded - size, 0); }
+    return pos + 512 + padded;
+}
+
+fn _pkg_ar_hdr(hdr: int, name: str, size: int, mode: int) {
+    mem_fill(hdr, 60, 32);
+    mem_copy(hdr, name, str_len(name));
+    store8(hdr + 16, 48); store8(hdr + 28, 48); store8(hdr + 34, 48);
+    store8(hdr + 40, 49); store8(hdr + 41, 48); store8(hdr + 42, 48);
+    store8(hdr + 43, 48 + ((mode >>> 9) & 7)); store8(hdr + 44, 48 + ((mode >>> 6) & 7));
+    store8(hdr + 45, 48 + ((mode >>> 3) & 7)); store8(hdr + 46, 48 + (mode & 7));
+    let d: u8[12]; let n: int = 0; let v: int = size;
+    if (v == 0) { store8(d, 48); n = 1; } else { while (v > 0 && n < 10) { store8(d + n, 48 + (v % 10)); v = v / 10; n += 1; } }
+    for (let i: int = 0; i < n; i += 1) { store8(hdr + 48 + i, load8(d + n - 1 - i)); }
+    store8(hdr + 58, 0x60); store8(hdr + 59, 0x0A);
+}
+
+// Build a valid Debian `.deb` archive (`<out_dir>/<name>_<version>_amd64.deb`) containing:
+//   debian-binary, control.tar.gz, and data.tar.gz
+fn pkg_build_deb(spec: *PkgSpec) -> int {
+    if (pkg_validate_spec(spec) == 0 || spec.scratch_cap < 32768) { return PKG_ERR_ARGS; }
+    if (pkg_mkdir_p(spec.out_dir) != 0) { return PKG_ERR_SANDBOX; }
+    let p1: int = spec.scratch;
+    let txt: int = spec.scratch + 2048;
+    let work: int = spec.scratch + 8192;
+    let work_cap: int = spec.scratch_cap - 8192;
+    let half: int = work_cap / 2;
+
+    let bin_sz: int = _pkg_read_to_buf(spec.bin_path, work, half - 4096);
+    if (bin_sz <= 0) { return PKG_ERR_IO; }
+
+    // 1. control.tar.gz on stack (tiny!)
+    let t: int = pkg_sb_reset(txt);
+    t = pkg_sb_append_str(txt, t, 4096, "Package: "); t = pkg_sb_append_str(txt, t, 4096, spec.name);
+    t = pkg_sb_append_str(txt, t, 4096, "\nVersion: "); t = pkg_sb_append_str(txt, t, 4096, spec.version);
+    t = pkg_sb_append_str(txt, t, 4096, "\nSection: utils\nPriority: optional\nArchitecture: amd64\nMaintainer: Atherium <dev@atherium.org>\nDescription: ");
+    t = pkg_sb_append_str(txt, t, 4096, spec.name);
+    t = pkg_sb_append_str(txt, t, 4096, " packaged with pkg.athlib\n");
+    let ctar: u8[2048];
+    let cp: int = _pkg_tar_add(ctar, 0, 2048, "./control", 48, txt + 2, t, 420);
+    if (cp < 0 || cp + 1024 > 2048) { return PKG_ERR_ARGS; }
+    mem_fill(ctar + cp, 1024, 0); cp += 1024;
+    let cgz: u8[1024];
+    let cgz_len: int = _pkg_gzip_buf(ctar, cp, cgz, 1024);
+    if (cgz_len <= 0) { return PKG_ERR_IO; }
+
+    // 2. data.tar -> work + half
+    let dtar: int = work + half;
+    let dp: int = 0;
+    dp = _pkg_tar_add(dtar, dp, half, "./usr", 53, 0, 0, 493);
+    dp = _pkg_tar_add(dtar, dp, half, "./usr/bin", 53, 0, 0, 493);
+    let bp: int = pkg_sb_reset(p1);
+    bp = pkg_sb_append_str(p1, bp, 2048, "./usr/bin/");
+    bp = pkg_sb_append_str(p1, bp, 2048, spec.name);
+    dp = _pkg_tar_add(dtar, dp, half, pkg_sb_str(p1), 48, work, bin_sz, 493);
+    if (dp < 0 || dp + 1024 > half) { return PKG_ERR_ARGS; }
+    mem_fill(dtar + dp, 1024, 0); dp += 1024;
+
+    // GZIP data.tar -> work
+    let dgz_len: int = _pkg_gzip_buf(dtar, dp, work, half);
+    if (dgz_len <= 0) { return PKG_ERR_IO; }
+
+    // 3. Stream `ar` archive to disk
+    let op: int = pkg_sb_reset(p1);
+    op = pkg_sb_append_str(p1, op, 2048, spec.out_dir);
+    op = pkg_sb_append_str(p1, op, 2048, "/");
+    op = pkg_sb_append_str(p1, op, 2048, spec.name);
+    op = pkg_sb_append_str(p1, op, 2048, "_");
+    op = pkg_sb_append_str(p1, op, 2048, spec.version);
+    op = pkg_sb_append_str(p1, op, 2048, "_amd64.deb");
+    if (op < 0) { return PKG_ERR_ARGS; }
+    let fd: int = fd_open(pkg_sb_str(p1), 1, 420);
+    if (fd < 0) { return (fd == -100) ? PKG_ERR_SANDBOX : PKG_ERR_IO; }
+
+    let ahdr: u8[64];
+    let pad: u8[1]; store8(pad, 10);
+    pkg_fd_write_all(fd, str_addr("!<arch>\n"), 8);
+    _pkg_ar_hdr(ahdr, "debian-binary", 4, 420);
+    pkg_fd_write_all(fd, ahdr, 60);
+    pkg_fd_write_all(fd, str_addr("2.0\n"), 4);
+
+    _pkg_ar_hdr(ahdr, "control.tar.gz", cgz_len, 420);
+    pkg_fd_write_all(fd, ahdr, 60);
+    pkg_fd_write_all(fd, cgz, cgz_len);
+    if ((cgz_len & 1) != 0) { pkg_fd_write_all(fd, pad, 1); }
+
+    _pkg_ar_hdr(ahdr, "data.tar.gz", dgz_len, 420);
+    pkg_fd_write_all(fd, ahdr, 60);
+    pkg_fd_write_all(fd, work, dgz_len);
+    if ((dgz_len & 1) != 0) { pkg_fd_write_all(fd, pad, 1); }
+
+    fd_close(fd);
+    return PKG_OK;
+}
+
+// Build a Progressive Web App (PWA) directory `<out_dir>/<name>-pwa/` around a `.wath` bundle.
+fn pkg_build_web_pwa(spec: *PkgSpec, wath_path: str) -> int {
+    if (pkg_validate_spec(spec) == 0 || wath_path == 0) { return PKG_ERR_ARGS; }
+    let p1: int = spec.scratch;
+    let p2: int = spec.scratch + 2048;
+    let txt: int = spec.scratch + 4096;
+    let io_buf: int = spec.scratch + 8192;
+    let io_cap: int = spec.scratch_cap - 8192;
+    if (pkg_mkdir_p(spec.out_dir) != 0) { return PKG_ERR_SANDBOX; }
+
+    let n: int = pkg_sb_reset(p1);
+    n = pkg_sb_append_str(p1, n, 2048, spec.out_dir);
+    n = pkg_sb_append_str(p1, n, 2048, "/");
+    n = pkg_sb_append_str(p1, n, 2048, spec.name);
+    n = pkg_sb_append_str(p1, n, 2048, "-pwa");
+    if (n < 0) { return PKG_ERR_ARGS; }
+    let wdir: str = pkg_sb_str(p1);
+    if (pkg_mkdir_p(wdir) != 0) { return PKG_ERR_SANDBOX; }
+
+    let wp: int = pkg_sb_reset(p2);
+    wp = pkg_sb_append_str(p2, wp, 2048, wdir);
+    wp = pkg_sb_append_str(p2, wp, 2048, "/");
+    wp = pkg_sb_append_str(p2, wp, 2048, spec.name);
+    wp = pkg_sb_append_str(p2, wp, 2048, ".wath");
+    if (pkg_copy_file(wath_path, pkg_sb_str(p2), io_buf, io_cap) != 0) { return PKG_ERR_IO; }
+
+    let t: int = pkg_sb_reset(txt);
+    t = pkg_sb_append_str(txt, t, 4096, "{\"name\":\""); t = pkg_sb_append_str(txt, t, 4096, spec.name);
+    t = pkg_sb_append_str(txt, t, 4096, "\",\"short_name\":\""); t = pkg_sb_append_str(txt, t, 4096, spec.name);
+    t = pkg_sb_append_str(txt, t, 4096, "\",\"start_url\":\".\",\"display\":\"standalone\",\"background_color\":\"#111318\",\"theme_color\":\"#111318\"}\n");
+    if (pkg_write_text(pkg_join2(p2, 2048, wdir, "manifest.webmanifest"), txt, t) != 0) { return PKG_ERR_IO; }
+
+    t = pkg_sb_reset(txt);
+    t = pkg_sb_append_str(txt, t, 4096, "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>");
+    t = pkg_sb_append_str(txt, t, 4096, spec.name);
+    t = pkg_sb_append_str(txt, t, 4096, "</title><link rel=\"manifest\" href=\"manifest.webmanifest\"></head><body><canvas id=\"ath\"></canvas><script>if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js');</script></body></html>\n");
+    if (pkg_write_text(pkg_join2(p2, 2048, wdir, "index.html"), txt, t) != 0) { return PKG_ERR_IO; }
+
+    t = pkg_sb_reset(txt);
+    t = pkg_sb_append_str(txt, t, 4096, "self.addEventListener('install',e=>e.waitUntil(caches.open('");
+    t = pkg_sb_append_str(txt, t, 4096, spec.app_id);
+    t = pkg_sb_append_str(txt, t, 4096, "').then(c=>c.addAll(['./','index.html','manifest.webmanifest','");
+    t = pkg_sb_append_str(txt, t, 4096, spec.name);
+    t = pkg_sb_append_str(txt, t, 4096, ".wath']))));\n");
+    return pkg_write_text(pkg_join2(p2, 2048, wdir, "sw.js"), txt, t);
+}
+
+// Build a Windows `.msix` container (`<out_dir>/<name>.msix`) streaming via pkg_zip_* (works with any scratch).
+fn pkg_build_msix(spec: *PkgSpec) -> int {
+    if (pkg_validate_spec(spec) == 0) { return PKG_ERR_ARGS; }
+    if (pkg_mkdir_p(spec.out_dir) != 0) { return PKG_ERR_SANDBOX; }
+    let p1: int = spec.scratch;
+    let cd_buf: int = spec.scratch + 2048;
+    let txt: int = spec.scratch + 4096;
+    let io_buf: int = spec.scratch + 8192;
+    let io_cap: int = spec.scratch_cap - 8192;
+
+    let op: int = pkg_sb_reset(p1);
+    op = pkg_sb_append_str(p1, op, 2048, spec.out_dir);
+    op = pkg_sb_append_str(p1, op, 2048, "/");
+    op = pkg_sb_append_str(p1, op, 2048, spec.name);
+    op = pkg_sb_append_str(p1, op, 2048, ".msix");
+    if (op < 0) { return PKG_ERR_ARGS; }
+
+    let z: PkgZipState;
+    let zb: int = pkg_zip_begin(&z, pkg_sb_str(p1), cd_buf, 2048);
+    if (zb != 0) { return zb; }
+
+    let ep: int = pkg_sb_reset(p1);
+    ep = pkg_sb_append_str(p1, ep, 2048, spec.name);
+    ep = pkg_sb_append_str(p1, ep, 2048, ".exe");
+    let exe_sz: int = file_size(spec.bin_path);
+    if (exe_sz <= 0) { fd_close(z.fd); return PKG_ERR_IO; }
+    if (pkg_zip_add_file(&z, pkg_sb_str(p1), spec.bin_path, 0, io_buf, io_cap) != 0) { fd_close(z.fd); return PKG_ERR_IO; }
+
+    let t: int = pkg_sb_reset(txt);
+    t = pkg_sb_append_str(txt, t, 4096, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Package xmlns=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10\">\n  <Identity Name=\"");
+    t = pkg_sb_append_str(txt, t, 4096, spec.app_id);
+    t = pkg_sb_append_str(txt, t, 4096, "\" ProcessorArchitecture=\"x64\" Publisher=\"CN=Atherium\" Version=\"");
+    t = _pkg_append_win_ver(txt, t, 4096, spec.version);
+    t = pkg_sb_append_str(txt, t, 4096, "\"/>\n  <Properties><DisplayName>"); t = pkg_sb_append_str(txt, t, 4096, spec.name);
+    t = pkg_sb_append_str(txt, t, 4096, "</DisplayName><PublisherDisplayName>Atherium</PublisherDisplayName></Properties>\n  <Applications><Application Id=\"App\" Executable=\"");
+    t = pkg_sb_append_str(txt, t, 4096, spec.name);
+    t = pkg_sb_append_str(txt, t, 4096, ".exe\" EntryPoint=\"Windows.FullTrustApplication\"/></Applications>\n</Package>\n");
+    if (pkg_zip_add_mem(&z, "AppxManifest.xml", txt + 2, t, 0, io_buf) != 0) { fd_close(z.fd); return PKG_ERR_IO; }
+
+    t = pkg_sb_reset(txt);
+    t = pkg_sb_append_str(txt, t, 4096, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"exe\" ContentType=\"application/x-msdownload\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>\n");
+    if (pkg_zip_add_mem(&z, "[Content_Types].xml", txt + 2, t, 0, io_buf) != 0) { fd_close(z.fd); return PKG_ERR_IO; }
+
+    let ws: u8[720]; let b64: u8[48];
+    let bm: int = pkg_sb_reset(txt);
+    bm = pkg_sb_append_str(txt, bm, 4096, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<BlockMap xmlns=\"http://schemas.microsoft.com/appx/2010/blockmap\" HashMethod=\"http://www.w3.org/2001/04/xmlenc#sha256\">\n  <File Name=\"");
+    bm = pkg_sb_append_str(txt, bm, 4096, spec.name);
+    bm = pkg_sb_append_str(txt, bm, 4096, ".exe\" Size=\"");
+    let d: u8[16]; let n: int = 0; let v: int = exe_sz;
+    if (v == 0) { store8(d, 48); n = 1; } else { while (v > 0 && n < 16) { store8(d + n, 48 + (v % 10)); v = v / 10; n += 1; } }
+    for (let ri: int = n - 1; ri >= 0; ri -= 1) { let c1: u8[1]; store8(c1, load8(d + ri)); bm = pkg_sb_append_bytes(txt, bm, 4096, c1, 1); }
+    bm = pkg_sb_append_str(txt, bm, 4096, "\">\n");
+    let bsz_chunk: int = (io_cap >= 65536) ? 65536 : io_cap;
+    let efd: int = fd_open(spec.bin_path, 0, 0);
+    if (efd >= 0) {
+        while (1) {
+            let rd: int = fd_read(efd, io_buf, bsz_chunk);
+            if (rd <= 0) { break; }
+            pkg_sha256_mem_b64(io_buf, rd, ws, b64);
+            bm = pkg_sb_append_str(txt, bm, 4096, "    <Block Hash=\"");
+            bm = pkg_sb_append_bytes(txt, bm, 4096, b64, 44);
+            bm = pkg_sb_append_str(txt, bm, 4096, "\"/>\n");
+        }
+        fd_close(efd);
+    }
+    bm = pkg_sb_append_str(txt, bm, 4096, "  </File>\n</BlockMap>\n");
+    if (bm < 0 || pkg_zip_add_mem(&z, "AppxBlockMap.xml", txt + 2, bm, 0, io_buf) != 0) { fd_close(z.fd); return PKG_ERR_IO; }
+    return pkg_zip_finish(&z, io_buf);
 }
