@@ -4,6 +4,7 @@
 // Zero libc, 100% bounds-checked, 4-engine bit-exact.
 
 use alloc;
+use deflate;
 
 // Image layout (24 bytes):
 //   +0  w    (int) width in pixels
@@ -237,6 +238,7 @@ fn img_encode_bmp(im: int, dst: int, cap: int) -> int {
     return total;
 }
 
+
 // Encode image as uncompressed 32-bit BGRA TGA (top-left origin) into dst[0..cap]. Returns bytes written, or -1.
 fn img_encode_tga(im: int, dst: int, cap: int) -> int {
     let w: int = load64(im);
@@ -261,4 +263,665 @@ fn img_encode_tga(im: int, dst: int, cap: int) -> int {
         }
     }
     return total;
+}
+
+// -------------------- Decoders (BMP / TGA / PPM / QOI / PNG) & 2D Draw/Filters --------------------
+
+fn _img_rd16_le(p: int) -> int {
+    return (load8(p) & 255) | ((load8(p + 1) & 255) << 8);
+}
+
+fn _img_rd32_le(p: int) -> int {
+    return (load8(p) & 255) | ((load8(p + 1) & 255) << 8) |
+           ((load8(p + 2) & 255) << 16) | ((load8(p + 3) & 255) << 24);
+}
+
+fn _img_rd32_be(p: int) -> int {
+    return ((load8(p) & 255) << 24) | ((load8(p + 1) & 255) << 16) |
+           ((load8(p + 2) & 255) << 8) | (load8(p + 3) & 255);
+}
+
+fn _img_st32_be(p: int, v: int) {
+    store8(p + 0, (v >>> 24) & 255);
+    store8(p + 1, (v >>> 16) & 255);
+    store8(p + 2, (v >>> 8) & 255);
+    store8(p + 3, v & 255);
+}
+
+fn img_decode_bmp(heap: int, src: int, len: int) -> int {
+    if (heap == 0 || src <= 0 || len < 54) { return 0; }
+    if ((load8(src) & 255) != 66 || (load8(src + 1) & 255) != 77) { return 0; }
+    let data_off: int = _img_rd32_le(src + 10);
+    let dib_sz: int   = _img_rd32_le(src + 14);
+    let w: int        = sext32(_img_rd32_le(src + 18));
+    let h_raw: int    = sext32(_img_rd32_le(src + 22));
+    let bpp: int      = _img_rd16_le(src + 28);
+    let comp: int     = _img_rd32_le(src + 30);
+    if (dib_sz < 40 || w <= 0 || w > 16384 || h_raw == 0 || comp != 0) { return 0; }
+    if (bpp != 24 && bpp != 32) { return 0; }
+    let top_down: int = (h_raw < 0) ? 1 : 0;
+    let h: int = top_down != 0 ? (0 - h_raw) : h_raw;
+    if (h > 16384) { return 0; }
+    let row_stride: int = ((w * (bpp / 8) + 3) / 4) * 4;
+    if (data_off < 54 || data_off + row_stride * h > len) { return 0; }
+    let im: int = img_new(heap, w, h);
+    if (im == 0) { return 0; }
+    let bypp: int = bpp / 8;
+    for (let y: int = 0; y < h; y += 1) {
+        let src_y: int = top_down != 0 ? y : (h - 1 - y);
+        let row: int = src + data_off + src_y * row_stride;
+        for (let x: int = 0; x < w; x += 1) {
+            let p: int = row + x * bypp;
+            let b: int = load8(p + 0) & 255;
+            let g: int = load8(p + 1) & 255;
+            let r: int = load8(p + 2) & 255;
+            let a: int = (bypp == 4) ? (load8(p + 3) & 255) : 255;
+            img_set_px(im, x, y, img_pack_rgba(r, g, b, a));
+        }
+    }
+    return im;
+}
+
+fn img_decode_tga(heap: int, src: int, len: int) -> int {
+    if (heap == 0 || src <= 0 || len < 18) { return 0; }
+    let id_len: int = load8(src + 0) & 255;
+    let img_ty: int = load8(src + 2) & 255;
+    let w: int = _img_rd16_le(src + 12);
+    let h: int = _img_rd16_le(src + 14);
+    let bpp: int = load8(src + 16) & 255;
+    let desc: int = load8(src + 17) & 255;
+    if (img_ty != 2 || w <= 0 || h <= 0 || w > 16384 || h > 16384) { return 0; }
+    if (bpp != 24 && bpp != 32) { return 0; }
+    let bypp: int = bpp / 8;
+    let off: int = 18 + id_len;
+    if (off + w * h * bypp > len) { return 0; }
+    let im: int = img_new(heap, w, h);
+    if (im == 0) { return 0; }
+    let top_origin: int = ((desc & 0x20) != 0) ? 1 : 0;
+    for (let y: int = 0; y < h; y += 1) {
+        let dy: int = top_origin != 0 ? y : (h - 1 - y);
+        for (let x: int = 0; x < w; x += 1) {
+            let p: int = src + off + (y * w + x) * bypp;
+            let b: int = load8(p + 0) & 255;
+            let g: int = load8(p + 1) & 255;
+            let r: int = load8(p + 2) & 255;
+            let a: int = (bypp == 4) ? (load8(p + 3) & 255) : 255;
+            img_set_px(im, x, dy, img_pack_rgba(r, g, b, a));
+        }
+    }
+    return im;
+}
+
+fn _img_write_dec(dst: int, v: int) -> int {
+    let tmp: u8[16];
+    let n: int = 0;
+    let x: int = v;
+    if (x == 0) { store8(dst, 48); return 1; }
+    while (x > 0 && n < 16) { tmp[n] = 48 + (x % 10); x = x / 10; n += 1; }
+    for (let i: int = 0; i < n; i += 1) { store8(dst + i, tmp[n - 1 - i]); }
+    return n;
+}
+
+fn img_encode_ppm(im: int, dst: int, cap: int) -> int {
+    if (im <= 0 || dst <= 0) { return -1; }
+    let w: int = load64(im);
+    let h: int = load64(im + 8);
+    let hdr: u8[64];
+    let hp: int = hdr;
+    store8(hp + 0, 80); store8(hp + 1, 54); store8(hp + 2, 10); // "P6\n"
+    let pos: int = 3;
+    pos += _img_write_dec(hp + pos, w);
+    store8(hp + pos, 32); pos += 1;
+    pos += _img_write_dec(hp + pos, h);
+    store8(hp + pos, 10); pos += 1;
+    store8(hp + pos, 50); store8(hp + pos + 1, 53); store8(hp + pos + 2, 53); store8(hp + pos + 3, 10); // "255\n"
+    pos += 4;
+    let total: int = pos + w * h * 3;
+    if (cap < total) { return -1; }
+    mem_copy(dst, hp, pos);
+    let out_p: int = pos;
+    for (let y: int = 0; y < h; y += 1) {
+        for (let x: int = 0; x < w; x += 1) {
+            let px: int = img_get_px(im, x, y);
+            store8(dst + out_p + 0, (px >>> 24) & 255);
+            store8(dst + out_p + 1, (px >>> 16) & 255);
+            store8(dst + out_p + 2, (px >>> 8) & 255);
+            out_p += 3;
+        }
+    }
+    return total;
+}
+
+fn _ppm_skip_ws(src: int, len: int, pos_ptr: int) {
+    let p: int = load64(pos_ptr);
+    while (p < len) {
+        let c: int = load8(src + p) & 255;
+        if (c == 35) { // '#'
+            while (p < len && (load8(src + p) & 255) != 10) { p += 1; }
+        } else if (c == 32 || c == 9 || c == 10 || c == 13) {
+            p += 1;
+        } else { break; }
+    }
+    store64(pos_ptr, p);
+}
+
+fn _ppm_read_int(src: int, len: int, pos_ptr: int) -> int {
+    _ppm_skip_ws(src, len, pos_ptr);
+    let p: int = load64(pos_ptr);
+    if (p >= len) { return -1; }
+    let v: int = 0;
+    let got: int = 0;
+    while (p < len) {
+        let c: int = load8(src + p) & 255;
+        if (c < 48 || c > 57) { break; }
+        v = v * 10 + (c - 48);
+        got = 1;
+        p += 1;
+    }
+    store64(pos_ptr, p);
+    return (got != 0) ? v : -1;
+}
+
+fn img_decode_ppm(heap: int, src: int, len: int) -> int {
+    if (heap == 0 || src <= 0 || len < 9) { return 0; }
+    if ((load8(src) & 255) != 80 || (load8(src + 1) & 255) != 54) { return 0; }
+    let pos_box: int[1];
+    pos_box[0] = 2;
+    let w: int = _ppm_read_int(src, len, pos_box);
+    let h: int = _ppm_read_int(src, len, pos_box);
+    let mv: int = _ppm_read_int(src, len, pos_box);
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || mv != 255) { return 0; }
+    let pos: int = pos_box[0];
+    if (pos >= len) { return 0; }
+    pos += 1; // single whitespace byte after maxval
+    if (pos + w * h * 3 > len) { return 0; }
+    let im: int = img_new(heap, w, h);
+    if (im == 0) { return 0; }
+    for (let y: int = 0; y < h; y += 1) {
+        for (let x: int = 0; x < w; x += 1) {
+            let p: int = src + pos + (y * w + x) * 3;
+            img_set_px(im, x, y, img_pack_rgba(load8(p)&255, load8(p+1)&255, load8(p+2)&255, 255));
+        }
+    }
+    return im;
+}
+
+// QOI (Quite OK Image) lossless RGBA encoder
+fn img_encode_qoi(im: int, dst: int, cap: int) -> int {
+    if (im <= 0 || dst <= 0 || cap < 22) { return -1; }
+    let w: int = load64(im);
+    let h: int = load64(im + 8);
+    store8(dst + 0, 113); store8(dst + 1, 111); store8(dst + 2, 105); store8(dst + 3, 102); // "qoif"
+    _img_st32_be(dst + 4, w);
+    _img_st32_be(dst + 8, h);
+    store8(dst + 12, 4); // RGBA
+    store8(dst + 13, 0); // sRGB
+
+    let idx_r: int[64]; let idx_g: int[64]; let idx_b: int[64]; let idx_a: int[64];
+    for (let i: int = 0; i < 64; i += 1) { idx_r[i]=0; idx_g[i]=0; idx_b[i]=0; idx_a[i]=0; }
+    let pr: int = 0; let pg: int = 0; let pb: int = 0; let pa: int = 255;
+    let run: int = 0;
+    let p: int = 14;
+    let npix: int = w * h;
+    let data: int = load64(im + 16);
+    for (let i: int = 0; i < npix; i += 1) {
+        let off: int = data + i * 4;
+        let r: int = load8(off+0)&255; let g: int = load8(off+1)&255;
+        let b: int = load8(off+2)&255; let a: int = load8(off+3)&255;
+        if (r == pr && g == pg && b == pb && a == pa) {
+            run += 1;
+            if (run == 62 || i == npix - 1) {
+                if (p + 1 > cap - 8) { return -1; }
+                store8(dst + p, 0xC0 | (run - 1)); p += 1;
+                run = 0;
+            }
+        } else {
+            if (run > 0) {
+                if (p + 1 > cap - 8) { return -1; }
+                store8(dst + p, 0xC0 | (run - 1)); p += 1;
+                run = 0;
+            }
+            let hi: int = (r * 3 + g * 5 + b * 7 + a * 11) & 63;
+            if (idx_r[hi] == r && idx_g[hi] == g && idx_b[hi] == b && idx_a[hi] == a) {
+                if (p + 1 > cap - 8) { return -1; }
+                store8(dst + p, hi); p += 1;
+            } else {
+                idx_r[hi]=r; idx_g[hi]=g; idx_b[hi]=b; idx_a[hi]=a;
+                if (a == pa) {
+                    let vr: int = (r - pr) & 255; if (vr > 127) { vr -= 256; }
+                    let vg: int = (g - pg) & 255; if (vg > 127) { vg -= 256; }
+                    let vb: int = (b - pb) & 255; if (vb > 127) { vb -= 256; }
+                    let vg_r: int = vr - vg;
+                    let vg_b: int = vb - vg;
+                    if (vr >= -2 && vr <= 1 && vg >= -2 && vg <= 1 && vb >= -2 && vb <= 1) {
+                        if (p + 1 > cap - 8) { return -1; }
+                        store8(dst + p, 0x40 | ((vr + 2) << 4) | ((vg + 2) << 2) | (vb + 2)); p += 1;
+                    } else if (vg >= -32 && vg <= 31 && vg_r >= -8 && vg_r <= 7 && vg_b >= -8 && vg_b <= 7) {
+                        if (p + 2 > cap - 8) { return -1; }
+                        store8(dst + p, 0x80 | (vg + 32));
+                        store8(dst + p + 1, ((vg_r + 8) << 4) | (vg_b + 8));
+                        p += 2;
+                    } else {
+                        if (p + 4 > cap - 8) { return -1; }
+                        store8(dst + p, 0xFE); store8(dst+p+1, r); store8(dst+p+2, g); store8(dst+p+3, b);
+                        p += 4;
+                    }
+                } else {
+                    if (p + 5 > cap - 8) { return -1; }
+                    store8(dst + p, 0xFF); store8(dst+p+1, r); store8(dst+p+2, g); store8(dst+p+3, b); store8(dst+p+4, a);
+                    p += 5;
+                }
+            }
+            pr = r; pg = g; pb = b; pa = a;
+        }
+    }
+    if (p + 8 > cap) { return -1; }
+    for (let i: int = 0; i < 7; i += 1) { store8(dst + p + i, 0); }
+    store8(dst + p + 7, 1);
+    return p + 8;
+}
+
+fn img_decode_qoi(heap: int, src: int, len: int) -> int {
+    if (heap == 0 || src <= 0 || len < 22) { return 0; }
+    if ((load8(src)&255) != 113 || (load8(src+1)&255) != 111 ||
+        (load8(src+2)&255) != 105 || (load8(src+3)&255) != 102) { return 0; }
+    let w: int = _img_rd32_be(src + 4);
+    let h: int = _img_rd32_be(src + 8);
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) { return 0; }
+    let im: int = img_new(heap, w, h);
+    if (im == 0) { return 0; }
+    let idx_r: int[64]; let idx_g: int[64]; let idx_b: int[64]; let idx_a: int[64];
+    for (let i: int = 0; i < 64; i += 1) { idx_r[i]=0; idx_g[i]=0; idx_b[i]=0; idx_a[i]=0; }
+    let r: int = 0; let g: int = 0; let b: int = 0; let a: int = 255;
+    let p: int = 14;
+    let npix: int = w * h;
+    let run: int = 0;
+    let end_lim: int = len - 8;
+    let data: int = load64(im + 16);
+    for (let i: int = 0; i < npix; i += 1) {
+        if (run > 0) {
+            run -= 1;
+        } else if (p < end_lim) {
+            let b1: int = load8(src + p) & 255; p += 1;
+            if (b1 == 0xFE) {
+                if (p + 3 > end_lim) { img_free(heap, im); return 0; }
+                r = load8(src+p)&255; g = load8(src+p+1)&255; b = load8(src+p+2)&255; p += 3;
+            } else if (b1 == 0xFF) {
+                if (p + 4 > end_lim) { img_free(heap, im); return 0; }
+                r = load8(src+p)&255; g = load8(src+p+1)&255; b = load8(src+p+2)&255; a = load8(src+p+3)&255; p += 4;
+            } else {
+                let tag: int = b1 & 0xC0;
+                if (tag == 0x00) {
+                    let hi: int = b1 & 63;
+                    r = idx_r[hi]; g = idx_g[hi]; b = idx_b[hi]; a = idx_a[hi];
+                } else if (tag == 0x40) {
+                    r = (r + ((b1 >>> 4) & 3) - 2) & 255;
+                    g = (g + ((b1 >>> 2) & 3) - 2) & 255;
+                    b = (b + (b1 & 3) - 2) & 255;
+                } else if (tag == 0x80) {
+                    if (p >= end_lim) { img_free(heap, im); return 0; }
+                    let b2: int = load8(src + p) & 255; p += 1;
+                    let vg: int = (b1 & 0x3F) - 32;
+                    r = (r + vg - 8 + ((b2 >>> 4) & 15)) & 255;
+                    g = (g + vg) & 255;
+                    b = (b + vg - 8 + (b2 & 15)) & 255;
+                } else {
+                    run = b1 & 0x3F;
+                }
+            }
+            let hi: int = (r * 3 + g * 5 + b * 7 + a * 11) & 63;
+            idx_r[hi]=r; idx_g[hi]=g; idx_b[hi]=b; idx_a[hi]=a;
+        }
+        let off: int = data + i * 4;
+        store8(off+0, r); store8(off+1, g); store8(off+2, b); store8(off+3, a);
+    }
+    return im;
+}
+
+// PNG encoder using zlib (DEFLATE via deflate.athlib or stored-block fallback when tight)
+fn _png_write_chunk(dst: int, pos: int, t0: int, t1: int, t2: int, t3: int, body: int, blen: int) -> int {
+    _img_st32_be(dst + pos, blen);
+    store8(dst + pos + 4, t0); store8(dst + pos + 5, t1);
+    store8(dst + pos + 6, t2); store8(dst + pos + 7, t3);
+    if (blen > 0 && body != dst + pos + 8) { mem_copy(dst + pos + 8, body, blen); }
+    let crc: int = deflate_crc32(dst + pos + 4, 4 + blen);
+    _img_st32_be(dst + pos + 8 + blen, crc);
+    return pos + 12 + blen;
+}
+
+fn img_encode_png(im: int, dst: int, cap: int) -> int {
+    if (im <= 0 || dst <= 0) { return -1; }
+    let w: int = load64(im);
+    let h: int = load64(im + 8);
+    let data: int = load64(im + 16);
+    let stride: int = 1 + w * 4;
+    let raw_len: int = stride * h;
+    // Minimum needed: sig(8) + IHDR(25) + IDAT(12 + 2 + blocks + 4) + IEND(12)
+    let min_stored: int = 8 + 25 + 12 + 6 + raw_len + (raw_len / 65535 + 1) * 5 + 12;
+    if (cap < 64) { return -1; }
+
+    // Write PNG signature + IHDR at dst[0..33)
+    store8(dst+0, 0x89); store8(dst+1, 80); store8(dst+2, 78); store8(dst+3, 71);
+    store8(dst+4, 13);   store8(dst+5, 10); store8(dst+6, 26); store8(dst+7, 10);
+    let ihdr: u8[13];
+    let ip: int = ihdr;
+    _img_st32_be(ip + 0, w); _img_st32_be(ip + 4, h);
+    store8(ip + 8, 8); store8(ip + 9, 6); store8(ip + 10, 0); store8(ip + 11, 0); store8(ip + 12, 0);
+    let pos: int = _png_write_chunk(dst, 8, 73, 72, 68, 82, ip, 13); // "IHDR"
+
+    // Try compressed zlib if caller buffer tail has room for uncompressed scanlines
+    if (cap >= pos + raw_len * 2 + 128) {
+        let scratch_raw: int = dst + cap - raw_len;
+        for (let y: int = 0; y < h; y += 1) {
+            let row_out: int = scratch_raw + y * stride;
+            store8(row_out, 0); // Filter None
+            mem_copy(row_out + 1, data + y * w * 4, w * 4);
+        }
+        let zlen: int = zlib_compress(scratch_raw, raw_len, dst + pos + 8, cap - pos - 24 - raw_len);
+        if (zlen > 0) {
+            pos = _png_write_chunk(dst, pos, 73, 68, 65, 84, dst + pos + 8, zlen); // "IDAT"
+            pos = _png_write_chunk(dst, pos, 73, 69, 78, 68, dst + pos + 8, 0);    // "IEND"
+            return pos;
+        }
+    }
+
+    if (cap < min_stored) { return -1; }
+    let idat_body: int = dst + pos + 8;
+    store8(idat_body + 0, 0x78); store8(idat_body + 1, 0x01); // zlib header
+    let zp: int = 2;
+    let ad_a: int = 1; let ad_b: int = 0;
+    // Emit stored DEFLATE blocks up to 65535B (actually chunk scanline-by-scanline cleanly)
+    let rem_y: int = 0;
+    while (rem_y < h) {
+        let b_bytes: int = stride;
+        let max_rows: int = 65535 / stride;
+        if (max_rows < 1) { max_rows = 1; }
+        let take_rows: int = h - rem_y;
+        if (take_rows > max_rows) { take_rows = max_rows; }
+        let blen: int = take_rows * b_bytes;
+        if (blen > 65535) { blen = 65535; take_rows = 0; }
+        let is_last: int = ((rem_y + take_rows) >= h && b_bytes <= 65535) ? 1 : 0;
+        if (take_rows == 0) {
+            // Single row > 65535B: emit raw row in 65535B slices
+            let row_off: int = 0;
+            while (row_off < stride) {
+                let seg: int = stride - row_off;
+                if (seg > 65535) { seg = 65535; }
+                let fin: int = (rem_y == h - 1 && row_off + seg == stride) ? 1 : 0;
+                store8(idat_body + zp, fin);
+                _img_st16_le(idat_body + zp + 1, seg);
+                _img_st16_le(idat_body + zp + 3, (~seg) & 0xFFFF);
+                zp += 5;
+                for (let k: int = 0; k < seg; k += 1) {
+                    let c: int = (row_off + k == 0) ? 0 : (load8(data + rem_y * w * 4 + row_off + k - 1) & 255);
+                    store8(idat_body + zp, c); zp += 1;
+                    ad_a = (ad_a + c) % 65521; ad_b = (ad_b + ad_a) % 65521;
+                }
+                row_off += seg;
+            }
+            rem_y += 1;
+        } else {
+            store8(idat_body + zp, is_last);
+            _img_st16_le(idat_body + zp + 1, blen);
+            _img_st16_le(idat_body + zp + 3, (~blen) & 0xFFFF);
+            zp += 5;
+            for (let r: int = 0; r < take_rows; r += 1) {
+                store8(idat_body + zp, 0); zp += 1;
+                ad_b = (ad_b + ad_a) % 65521;
+                let row_p: int = data + (rem_y + r) * w * 4;
+                for (let k: int = 0; k < w * 4; k += 1) {
+                    let c: int = load8(row_p + k) & 255;
+                    store8(idat_body + zp, c); zp += 1;
+                    ad_a = (ad_a + c) % 65521; ad_b = (ad_b + ad_a) % 65521;
+                }
+            }
+            rem_y += take_rows;
+        }
+    }
+    _img_st32_be(idat_body + zp, ((ad_b << 16) | ad_a) & 0xFFFFFFFF);
+    zp += 4;
+    pos = _png_write_chunk(dst, pos, 73, 68, 65, 84, idat_body, zp);
+    pos = _png_write_chunk(dst, pos, 73, 69, 78, 68, dst + pos + 8, 0);
+    return pos;
+}
+
+fn _png_paeth(a: int, b: int, c: int) -> int {
+    let p: int = a + b - c;
+    let pa: int = (p >= a) ? (p - a) : (a - p);
+    let pb: int = (p >= b) ? (p - b) : (b - p);
+    let pc: int = (p >= c) ? (p - c) : (c - p);
+    if (pa <= pb && pa <= pc) { return a; }
+    if (pb <= pc) { return b; }
+    return c;
+}
+
+fn img_decode_png(heap: int, src: int, len: int) -> int {
+    if (heap == 0 || src <= 0 || len < 57) { return 0; }
+    if ((load8(src)&255) != 0x89 || (load8(src+1)&255) != 80 ||
+        (load8(src+2)&255) != 78 || (load8(src+3)&255) != 71) { return 0; }
+    let pos: int = 8;
+    let w: int = 0; let h: int = 0; let ctype: int = -1;
+    let idat_total: int = 0;
+    // Pass 1: parse IHDR and measure IDAT bytes
+    let scan: int = pos;
+    while (scan + 12 <= len) {
+        let clen: int = _img_rd32_be(src + scan);
+        if (clen < 0 || scan + 12 + clen > len) { return 0; }
+        let c0: int = load8(src+scan+4)&255; let c1: int = load8(src+scan+5)&255;
+        let c2: int = load8(src+scan+6)&255; let c3: int = load8(src+scan+7)&255;
+        let bd: int = src + scan + 8;
+        if (c0 == 73 && c1 == 72 && c2 == 68 && c3 == 82) { // IHDR
+            if (clen < 13) { return 0; }
+            w = _img_rd32_be(bd + 0); h = _img_rd32_be(bd + 4);
+            let depth: int = load8(bd + 8) & 255;
+            ctype = load8(bd + 9) & 255;
+            let comp: int = load8(bd + 10) & 255;
+            let flt: int  = load8(bd + 11) & 255;
+            let ilc: int  = load8(bd + 12) & 255;
+            if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || depth != 8 || comp != 0 || flt != 0 || ilc != 0) {
+                return 0;
+            }
+            if (ctype != 2 && ctype != 6) { return 0; }
+        } else if (c0 == 73 && c1 == 68 && c2 == 65 && c3 == 84) { // IDAT
+            idat_total += clen;
+        } else if (c0 == 73 && c1 == 69 && c2 == 78 && c3 == 68) { // IEND
+            break;
+        }
+        scan += 12 + clen;
+    }
+    if (w <= 0 || idat_total <= 0) { return 0; }
+    let ch: int = (ctype == 6) ? 4 : 3;
+    let raw_expect: int = h * (1 + w * ch);
+    let zbuf: int = heap_alloc(heap, idat_total + 16);
+    let raw: int  = heap_alloc(heap, raw_expect + 16);
+    if (zbuf == 0 || raw == 0) {
+        if (zbuf != 0) { heap_free(heap, zbuf); }
+        if (raw != 0)  { heap_free(heap, raw); }
+        return 0;
+    }
+    let zp: int = 0;
+    scan = 8;
+    while (scan + 12 <= len) {
+        let clen: int = _img_rd32_be(src + scan);
+        let c0: int = load8(src+scan+4)&255; let c1: int = load8(src+scan+5)&255;
+        let c2: int = load8(src+scan+6)&255; let c3: int = load8(src+scan+7)&255;
+        if (c0 == 73 && c1 == 68 && c2 == 65 && c3 == 84) {
+            if (clen > 0) { mem_copy(zbuf + zp, src + scan + 8, clen); zp += clen; }
+        } else if (c0 == 73 && c1 == 69 && c2 == 78 && c3 == 68) { break; }
+        scan += 12 + clen;
+    }
+    let dec_n: int = zlib_decompress(zbuf, zp, raw, raw_expect + 16);
+    heap_free(heap, zbuf);
+    if (dec_n < raw_expect) { heap_free(heap, raw); return 0; }
+
+    let im: int = img_new(heap, w, h);
+    if (im == 0) { heap_free(heap, raw); return 0; }
+    let stride: int = 1 + w * ch;
+    let rbytes: int = w * ch;
+    // Unfilter in-place over raw scanlines (replacing bytes[1..] with reconstructed values)
+    for (let y: int = 0; y < h; y += 1) {
+        let rptr: int = raw + y * stride;
+        let ft: int = load8(rptr) & 255;
+        let px: int = rptr + 1;
+        let prev: int = (y > 0) ? (raw + (y - 1) * stride + 1) : 0;
+        for (let i: int = 0; i < rbytes; i += 1) {
+            let x: int = load8(px + i) & 255;
+            let a: int = (i >= ch) ? (load8(px + i - ch) & 255) : 0;
+            let b: int = (prev != 0) ? (load8(prev + i) & 255) : 0;
+            let c: int = (prev != 0 && i >= ch) ? (load8(prev + i - ch) & 255) : 0;
+            let v: int = x;
+            if (ft == 1)      { v = (x + a) & 255; }
+            else if (ft == 2) { v = (x + b) & 255; }
+            else if (ft == 3) { v = (x + ((a + b) >>> 1)) & 255; }
+            else if (ft == 4) { v = (x + _png_paeth(a, b, c)) & 255; }
+            store8(px + i, v);
+        }
+        for (let x: int = 0; x < w; x += 1) {
+            let sp: int = px + x * ch;
+            let r: int = load8(sp+0)&255; let g: int = load8(sp+1)&255; let b: int = load8(sp+2)&255;
+            let av: int = (ch == 4) ? (load8(sp+3)&255) : 255;
+            img_set_px(im, x, y, img_pack_rgba(r, g, b, av));
+        }
+    }
+    heap_free(heap, raw);
+    return im;
+}
+
+// 2D Blit, Drawing & Image Filters
+fn img_blit_alpha(dst: int, dx: int, dy: int, src: int) {
+    if (dst == 0 || src == 0) { return; }
+    let sw: int = load64(src); let sh: int = load64(src + 8);
+    let dw: int = load64(dst); let dh: int = load64(dst + 8);
+    for (let y: int = 0; y < sh; y += 1) {
+        let ty: int = dy + y;
+        if (ty < 0 || ty >= dh) { continue; }
+        for (let x: int = 0; x < sw; x += 1) {
+            let tx: int = dx + x;
+            if (tx < 0 || tx >= dw) { continue; }
+            let sc: int = img_get_px(src, x, y);
+            let sa: int = sc & 255;
+            if (sa == 0) { continue; }
+            if (sa == 255) { img_set_px(dst, tx, ty, sc); continue; }
+            let dc: int = img_get_px(dst, tx, ty);
+            let ia: int = 255 - sa;
+            let r: int = (((sc>>>24)&255)*sa + ((dc>>>24)&255)*ia) / 255;
+            let g: int = (((sc>>>16)&255)*sa + ((dc>>>16)&255)*ia) / 255;
+            let b: int = (((sc>>>8)&255)*sa  + ((dc>>>8)&255)*ia)  / 255;
+            let a: int = sa + ((dc & 255) * ia) / 255;
+            img_set_px(dst, tx, ty, img_pack_rgba(r, g, b, a));
+        }
+    }
+}
+
+fn img_draw_rect(im: int, rx: int, ry: int, rw: int, rh: int, rgba: int) {
+    if (im == 0 || rw <= 0 || rh <= 0) { return; }
+    for (let y: int = ry; y < ry + rh; y += 1) {
+        for (let x: int = rx; x < rx + rw; x += 1) { img_set_px(im, x, y, rgba); }
+    }
+}
+
+fn img_draw_line(im: int, x0_in: int, y0_in: int, x1: int, y1: int, rgba: int) {
+    if (im == 0) { return; }
+    let x0: int = x0_in; let y0: int = y0_in;
+    let dx: int = (x1 >= x0) ? (x1 - x0) : (x0 - x1);
+    let dy: int = (y1 >= y0) ? (y1 - y0) : (y0 - y1);
+    let sx: int = (x0 < x1) ? 1 : -1;
+    let sy: int = (y0 < y1) ? 1 : -1;
+    let err: int = dx - dy;
+    while (1) {
+        img_set_px(im, x0, y0, rgba);
+        if (x0 == x1 && y0 == y1) { break; }
+        let e2: int = err * 2;
+        if (e2 > 0 - dy) { err -= dy; x0 += sx; }
+        if (e2 < dx)     { err += dx; y0 += sy; }
+    }
+}
+
+fn img_fill_circle(im: int, cx: int, cy: int, rad: int, rgba: int) {
+    if (im == 0 || rad < 0) { return; }
+    let r2: int = rad * rad;
+    for (let dy: int = -rad; dy <= rad; dy += 1) {
+        for (let dx: int = -rad; dx <= rad; dx += 1) {
+            if (dx * dx + dy * dy <= r2) { img_set_px(im, cx + dx, cy + dy, rgba); }
+        }
+    }
+}
+
+fn img_convolve3x3(heap: int, im: int, kernel9_f64: int, divisor: float) -> int {
+    if (heap == 0 || im == 0 || kernel9_f64 == 0) { return 0; }
+    let w: int = load64(im); let h: int = load64(im + 8);
+    let out: int = img_new(heap, w, h);
+    if (out == 0) { return 0; }
+    let inv: float = (fabs(divisor) > 1e-12) ? (1.0 / divisor) : 1.0;
+    for (let y: int = 0; y < h; y += 1) {
+        for (let x: int = 0; x < w; x += 1) {
+            let sr: float = 0.0; let sg: float = 0.0; let sb: float = 0.0;
+            for (let ky: int = -1; ky <= 1; ky += 1) {
+                let yy: int = (y + ky < 0) ? 0 : ((y + ky >= h) ? (h - 1) : (y + ky));
+                for (let kx: int = -1; kx <= 1; kx += 1) {
+                    let xx: int = (x + kx < 0) ? 0 : ((x + kx >= w) ? (w - 1) : (x + kx));
+                    let kw: float = load_f64(kernel9_f64 + ((ky + 1) * 3 + (kx + 1)) * 8);
+                    let px: int = img_get_px(im, xx, yy);
+                    sr += to_float((px >>> 24) & 255) * kw;
+                    sg += to_float((px >>> 16) & 255) * kw;
+                    sb += to_float((px >>> 8)  & 255) * kw;
+                }
+            }
+            let r: int = to_int(sr * inv); if (r < 0) { r = 0; } if (r > 255) { r = 255; }
+            let g: int = to_int(sg * inv); if (g < 0) { g = 0; } if (g > 255) { g = 255; }
+            let b: int = to_int(sb * inv); if (b < 0) { b = 0; } if (b > 255) { b = 255; }
+            img_set_px(out, x, y, img_pack_rgba(r, g, b, img_get_px(im, x, y) & 255));
+        }
+    }
+    return out;
+}
+
+fn img_gaussian_blur(heap: int, im: int) -> int {
+    let k: float[9];
+    k[0]=1.0; k[1]=2.0; k[2]=1.0;
+    k[3]=2.0; k[4]=4.0; k[5]=2.0;
+    k[6]=1.0; k[7]=2.0; k[8]=1.0;
+    return img_convolve3x3(heap, im, k, 16.0);
+}
+
+fn img_sobel_edges(heap: int, im: int) -> int {
+    if (heap == 0 || im == 0) { return 0; }
+    let w: int = load64(im); let h: int = load64(im + 8);
+    let out: int = img_new(heap, w, h);
+    if (out == 0) { return 0; }
+    for (let y: int = 0; y < h; y += 1) {
+        let ym: int = (y > 0) ? (y - 1) : 0;
+        let yp: int = (y + 1 < h) ? (y + 1) : (h - 1);
+        for (let x: int = 0; x < w; x += 1) {
+            let xm: int = (x > 0) ? (x - 1) : 0;
+            let xp: int = (x + 1 < w) ? (x + 1) : (w - 1);
+            let p00: int = (img_get_px(im, xm, ym) >>> 16) & 255;
+            let p10: int = (img_get_px(im, x,  ym) >>> 16) & 255;
+            let p20: int = (img_get_px(im, xp, ym) >>> 16) & 255;
+            let p01: int = (img_get_px(im, xm, y ) >>> 16) & 255;
+            let p21: int = (img_get_px(im, xp, y ) >>> 16) & 255;
+            let p02: int = (img_get_px(im, xm, yp) >>> 16) & 255;
+            let p12: int = (img_get_px(im, x,  yp) >>> 16) & 255;
+            let p22: int = (img_get_px(im, xp, yp) >>> 16) & 255;
+            let gx: int = (p20 + 2 * p21 + p22) - (p00 + 2 * p01 + p02);
+            let gy: int = (p02 + 2 * p12 + p22) - (p00 + 2 * p10 + p20);
+            let mag: int = ((gx >= 0 ? gx : -gx) + (gy >= 0 ? gy : -gy));
+            if (mag > 255) { mag = 255; }
+            img_set_px(out, x, y, img_pack_rgba(mag, mag, mag, 255));
+        }
+    }
+    return out;
+}
+
+fn img_rotate90(heap: int, im: int) -> int {
+    if (heap == 0 || im == 0) { return 0; }
+    let w: int = load64(im); let h: int = load64(im + 8);
+    let out: int = img_new(heap, h, w);
+    if (out == 0) { return 0; }
+    for (let y: int = 0; y < h; y += 1) {
+        for (let x: int = 0; x < w; x += 1) {
+            img_set_px(out, h - 1 - y, x, img_get_px(im, x, y));
+        }
+    }
+    return out;
 }

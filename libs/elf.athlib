@@ -166,3 +166,235 @@ fn elf64_build_exec(out: int, out_cap: int, base_vaddr: int, code: int, code_len
     mem_copy(out + 256, code, code_len);
     return total;
 }
+
+// Section header table constants
+const ELF_SHT_SYMTAB  = 2;
+const ELF_SHT_STRTAB  = 3;
+const ELF_SHT_RELA    = 4;
+const ELF_SHT_DYNSYM  = 11;
+
+// Read Shdr `idx` into 80-byte `out_info`:
+//   [+0] name_off, [+8] type, [+16] flags, [+24] addr, [+32] offset,
+//   [+40] size, [+48] link, [+56] info, [+64] addralign, [+72] entsize
+fn elf64_shdr_info(buf: int, len: int, idx: int, out_info: int) -> int {
+    if (elf64_valid(buf, len) == 0 || out_info <= 0 || idx < 0) { return -1; }
+    let shentsz: int = _elf_u16(buf + 58);
+    let shnum: int   = _elf_u16(buf + 60);
+    let shoff: int   = _elf_u64(buf + 40);
+    if (idx >= shnum || shentsz < 64 || shoff < 64) { return -1; }
+    if (idx > (len - shoff) / shentsz) { return -1; }
+    let off: int = shoff + idx * shentsz;
+    if (off + 64 > len) { return -1; }
+    let s: int = buf + off;
+    store64(out_info + 0,  _elf_u32(s + 0));
+    store64(out_info + 8,  _elf_u32(s + 4));
+    store64(out_info + 16, _elf_u64(s + 8));
+    store64(out_info + 24, _elf_u64(s + 16));
+    store64(out_info + 32, _elf_u64(s + 24));
+    store64(out_info + 40, _elf_u64(s + 32));
+    store64(out_info + 48, _elf_u32(s + 40));
+    store64(out_info + 56, _elf_u32(s + 44));
+    store64(out_info + 64, _elf_u64(s + 48));
+    store64(out_info + 72, _elf_u64(s + 56));
+    return 0;
+}
+
+fn elf64_shstrtab_off(buf: int, len: int) -> int {
+    if (elf64_valid(buf, len) == 0) { return -1; }
+    let shstrndx: int = _elf_u16(buf + 62);
+    let info: int[10];
+    if (elf64_shdr_info(buf, len, shstrndx, info) != 0) { return -1; }
+    return info[4];
+}
+
+// Copy NUL-terminated section name into `out_name[0..cap)`. Returns name length or -1.
+fn elf64_section_name(buf: int, len: int, sh_idx: int, out_name: int, cap: int) -> int {
+    if (out_name <= 0 || cap <= 0) { return -1; }
+    let str_off: int = elf64_shstrtab_off(buf, len);
+    if (str_off < 0) { return -1; }
+    let shstrndx: int = _elf_u16(buf + 62);
+    let sinfo: int[10];
+    if (elf64_shdr_info(buf, len, shstrndx, sinfo) != 0) { return -1; }
+    let info: int[10];
+    if (elf64_shdr_info(buf, len, sh_idx, info) != 0) { return -1; }
+    let noff: int = info[0];
+    if (noff < 0 || noff >= sinfo[5] || str_off + noff >= len) { return -1; }
+    let n: int = 0;
+    while (n < cap - 1 && str_off + noff + n < len && n < sinfo[5] - noff) {
+        let ch: int = load8(buf + str_off + noff + n);
+        if (ch == 0) { break; }
+        store8(out_name + n, ch);
+        n += 1;
+    }
+    store8(out_name + n, 0);
+    return n;
+}
+
+fn elf64_find_section(buf: int, len: int, name_str: int, out_info: int) -> int {
+    if (name_str <= 0) { return -1; }
+    let n: int = elf64_shnum(buf, len);
+    if (n <= 0) { return -1; }
+    let tmp: u8[128];
+    let info: int[10];
+    let want_len: int = str_len(name_str);
+    for (let i: int = 0; i < n; i += 1) {
+        let nl: int = elf64_section_name(buf, len, i, tmp, 128);
+        if (nl == want_len && mem_cmp(tmp, name_str, nl) == 0) {
+            if (out_info != 0 && elf64_shdr_info(buf, len, i, out_info) != 0) { return -1; }
+            return i;
+        }
+        let _keep: int = info[0];
+    }
+    return -1;
+}
+
+fn elf64_off_to_vaddr(buf: int, len: int, file_off: int) -> int {
+    if (elf64_valid(buf, len) == 0 || file_off < 0) { return -1; }
+    let n: int = elf64_phnum(buf, len);
+    let info: int[8];
+    for (let i: int = 0; i < n; i += 1) {
+        if (elf64_phdr_info(buf, len, i, info) != 0) { break; }
+        if (info[0] == ELF_PT_LOAD) {
+            let f0: int = info[2];
+            let fsz: int = info[5];
+            if (file_off >= f0 && fsz > 0 && (file_off - f0) < fsz) {
+                return info[3] + (file_off - f0);
+            }
+        }
+    }
+    return -1;
+}
+
+fn elf64_sym_count(buf: int, len: int, symtab_sh_idx: int) -> int {
+    let info: int[10];
+    if (elf64_shdr_info(buf, len, symtab_sh_idx, info) != 0) { return -1; }
+    let esz: int = (info[9] >= 24) ? info[9] : 24;
+    return info[5] / esz;
+}
+
+// Read Elf64_Sym `sym_idx` into 40-byte `out_sym`:
+//   [+0] st_name, [+8] st_info, [+16] st_shndx, [+24] st_value, [+32] st_size
+fn elf64_sym_info(buf: int, len: int, symtab_sh_idx: int, sym_idx: int, out_sym: int) -> int {
+    if (out_sym <= 0 || sym_idx < 0) { return -1; }
+    let sinfo: int[10];
+    if (elf64_shdr_info(buf, len, symtab_sh_idx, sinfo) != 0) { return -1; }
+    let esz: int = (sinfo[9] >= 24) ? sinfo[9] : 24;
+    if (sym_idx >= sinfo[5] / esz) { return -1; }
+    let off: int = sinfo[4] + sym_idx * esz;
+    if (off + 24 > len) { return -1; }
+    let p: int = buf + off;
+    store64(out_sym + 0,  _elf_u32(p + 0));
+    store64(out_sym + 8,  load8(p + 4) & 255);
+    store64(out_sym + 16, _elf_u16(p + 6));
+    store64(out_sym + 24, _elf_u64(p + 8));
+    store64(out_sym + 32, _elf_u64(p + 16));
+    return 0;
+}
+
+fn elf64_find_symbol(buf: int, len: int, sym_name: int, out_sym: int) -> int {
+    if (sym_name <= 0 || elf64_valid(buf, len) == 0) { return -1; }
+    let shnum: int = elf64_shnum(buf, len);
+    let want_len: int = str_len(sym_name);
+    let sinfo: int[10];
+    let strinfo: int[10];
+    let sym: int[5];
+    for (let s: int = 0; s < shnum; s += 1) {
+        if (elf64_shdr_info(buf, len, s, sinfo) != 0) { continue; }
+        if (sinfo[1] != ELF_SHT_SYMTAB && sinfo[1] != ELF_SHT_DYNSYM) { continue; }
+        if (elf64_shdr_info(buf, len, sinfo[6], strinfo) != 0) { continue; }
+        let cnt: int = elf64_sym_count(buf, len, s);
+        for (let i: int = 0; i < cnt; i += 1) {
+            if (elf64_sym_info(buf, len, s, i, sym) != 0) { break; }
+            let noff: int = sym[0];
+            let foff: int = strinfo[4] + noff;
+            if (noff > 0 && noff < strinfo[5] && foff + want_len < len) {
+                if (mem_cmp(buf + foff, sym_name, want_len) == 0 && load8(buf + foff + want_len) == 0) {
+                    if (out_sym != 0) { mem_copy64(out_sym, sym, 5); }
+                    return i;
+                }
+            }
+        }
+    }
+    return -1;
+}
+
+// Read Elf64_Rela entry `idx` into 32-byte `out_rela`: [+0] offset, [+8] sym_idx, [+16] type, [+24] addend
+fn elf64_rela_info(buf: int, len: int, rela_sh_idx: int, idx: int, out_rela: int) -> int {
+    if (out_rela <= 0 || idx < 0) { return -1; }
+    let sinfo: int[10];
+    if (elf64_shdr_info(buf, len, rela_sh_idx, sinfo) != 0) { return -1; }
+    if (sinfo[1] != ELF_SHT_RELA) { return -1; }
+    let esz: int = (sinfo[9] >= 24) ? sinfo[9] : 24;
+    if (idx >= sinfo[5] / esz) { return -1; }
+    let off: int = sinfo[4] + idx * esz;
+    if (off + 24 > len) { return -1; }
+    let p: int = buf + off;
+    let r_info: int = _elf_u64(p + 8);
+    store64(out_rela + 0,  _elf_u64(p + 0));
+    store64(out_rela + 8,  (r_info >>> 32) & 0xFFFFFFFF);
+    store64(out_rela + 16, r_info & 0xFFFFFFFF);
+    store64(out_rela + 24, _elf_u64(p + 16));
+    return 0;
+}
+
+// Build strict W^X multi-segment ELF64 executable:
+//   Seg 0 (RO headers, R), Seg 1 (.text, RX), optional Seg 2 (.rodata, R), optional Seg 3 (.data, RW)
+// Each segment is page-aligned (4096B) in file offset and vaddr so p_offset % 4096 == p_vaddr % 4096.
+fn elf64_build_exec_wx(out: int, out_cap: int, base_vaddr: int,
+                       code: int, code_len: int,
+                       rodata: int, rodata_len: int,
+                       data: int, data_len: int, machine: int) -> int {
+    if (out <= 0 || code <= 0 || code_len <= 0 || (base_vaddr & 4095) != 0) { return -1; }
+    let has_ro: int = (rodata != 0 && rodata_len > 0) ? 1 : 0;
+    let has_rw: int = (data != 0 && data_len > 0) ? 1 : 0;
+    let n_ph: int = 2 + has_ro + has_rw;
+    let hdr_sz: int = 64 + n_ph * 56;
+    let code_off: int = 4096;
+    let ro_off: int = code_off + ((code_len + 4095) & (-4096));
+    let rw_off: int = ro_off + (has_ro != 0 ? ((rodata_len + 4095) & (-4096)) : 0);
+    let total: int = rw_off + (has_rw != 0 ? data_len : 0);
+    if (total > out_cap || hdr_sz > 4096) { return -1; }
+
+    mem_fill(out, total, 0);
+    _elf_w32(out + 0, ELF_MAGIC);
+    store8(out + 4, ELF_CLASS64);
+    store8(out + 5, ELF_DATA_LSB);
+    store8(out + 6, 1);
+    _elf_w16(out + 16, ELF_ET_EXEC);
+    _elf_w16(out + 18, machine);
+    _elf_w32(out + 20, 1);
+    _elf_w64(out + 24, base_vaddr + code_off);
+    _elf_w64(out + 32, 64);
+    _elf_w16(out + 52, 64);
+    _elf_w16(out + 54, 56);
+    _elf_w16(out + 56, n_ph);
+
+    // Phdr 0: ELF headers (R)
+    let ph: int = out + 64;
+    _elf_w32(ph + 0, ELF_PT_LOAD); _elf_w32(ph + 4, ELF_PF_R);
+    _elf_w64(ph + 8, 0); _elf_w64(ph + 16, base_vaddr); _elf_w64(ph + 24, base_vaddr);
+    _elf_w64(ph + 32, hdr_sz); _elf_w64(ph + 40, hdr_sz); _elf_w64(ph + 48, 0x1000);
+    ph += 56;
+
+    // Phdr 1: .text (RX)
+    _elf_w32(ph + 0, ELF_PT_LOAD); _elf_w32(ph + 4, ELF_PF_R | ELF_PF_X);
+    _elf_w64(ph + 8, code_off); _elf_w64(ph + 16, base_vaddr + code_off); _elf_w64(ph + 24, base_vaddr + code_off);
+    _elf_w64(ph + 32, code_len); _elf_w64(ph + 40, code_len); _elf_w64(ph + 48, 0x1000);
+    mem_copy(out + code_off, code, code_len);
+    ph += 56;
+
+    if (has_ro != 0) {
+        _elf_w32(ph + 0, ELF_PT_LOAD); _elf_w32(ph + 4, ELF_PF_R);
+        _elf_w64(ph + 8, ro_off); _elf_w64(ph + 16, base_vaddr + ro_off); _elf_w64(ph + 24, base_vaddr + ro_off);
+        _elf_w64(ph + 32, rodata_len); _elf_w64(ph + 40, rodata_len); _elf_w64(ph + 48, 0x1000);
+        mem_copy(out + ro_off, rodata, rodata_len);
+        ph += 56;
+    }
+    if (has_rw != 0) {
+        _elf_w32(ph + 0, ELF_PT_LOAD); _elf_w32(ph + 4, ELF_PF_R | ELF_PF_W);
+        _elf_w64(ph + 8, rw_off); _elf_w64(ph + 16, base_vaddr + rw_off); _elf_w64(ph + 24, base_vaddr + rw_off);
+        _elf_w64(ph + 32, data_len); _elf_w64(ph + 40, data_len); _elf_w64(ph + 48, 0x1000);
+        mem_copy(out + rw_off, data, data_len);
+    }
+    return total;
+}

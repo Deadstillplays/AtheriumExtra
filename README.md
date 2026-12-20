@@ -8,7 +8,7 @@ Official extra libraries, language plugins, and themes for the **Atherium** prog
 
 ## Contents
 
-- `libs/` — **48 pure-Atherium domain, driver-kit, and extra libraries** (`audio`, `base64`, `bigint`, `bitstream`, `btree`, `cli`, `compress`, `crc_ecc`, `crypto_aead`, `csv`, `datetime`, `deflate`, `dns`, `drv_bus`, `drv_pci`, `drv_storage`, `drv_virtio`, `ecs`, `elf`, `fft`, `graph`, `http`, `image`, `ini`, `kv`, `log`, `noise`, `numerics`, `pe`, `pkg`, `reactor`, `regex`, `ringbuf`, `serde`, `stats`, `template`, `tensor`, `toml`, `ui`, `ui_draw`, `ui_theme`, `ui_widgets`, `url`, `uuid`, `vec`, `ws`, `x64_emit`, `xml`)
+- `libs/` — **54 pure-Atherium domain, driver-kit, and extra libraries** (`archive`, `audio`, `base64`, `bigint`, `bitstream`, `btree`, `cache`, `cli`, `compress`, `crc_ecc`, `crypto_aead`, `crypto_ext`, `csv`, `datetime`, `deflate`, `disasm`, `dns`, `drv_bus`, `drv_pci`, `drv_storage`, `drv_virtio`, `ecs`, `elf`, `fft`, `graph`, `http`, `image`, `ini`, `kv`, `log`, `noise`, `numerics`, `pe`, `physics`, `pkg`, `reactor`, `regex`, `ringbuf`, `serde`, `stats`, `template`, `tensor`, `tlsf`, `toml`, `ui`, `ui_draw`, `ui_theme`, `ui_widgets`, `url`, `uuid`, `vec`, `ws`, `x64_emit`, `xml`)
 - `plugins/` — **6 Atherium Studio language plugins** (`.athplugin`)
 - `themes/` — **2 Atherium Studio color themes** (`.aththeme`)
 

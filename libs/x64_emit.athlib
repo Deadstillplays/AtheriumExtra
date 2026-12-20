@@ -327,3 +327,269 @@ fn x64_emit_win64_write_exit(ctx: int, iat_getstdhandle_rva: int,
     if (x64_patch_rel32(ctx, lea_msg, msg_off) != 0) { return -1; }
     return 0;
 }
+
+// -------------------- Full ModRM / SIB Memory & ALU + SSE2 --------------------
+
+fn _x64_emit_modrm_disp(ctx: int, reg: int, base: int, disp32: int) {
+    let b3: int = base & 7;
+    let r3: int = reg & 7;
+    let md: int = 2;
+    if (disp32 == 0 && b3 != 5) { md = 0; }
+    else if (disp32 >= -128 && disp32 <= 127) { md = 1; }
+    x64_u8(ctx, (md << 6) | (r3 << 3) | b3);
+    if (b3 == 4) { x64_u8(ctx, 0x24); } // SIB for [rsp/r12 + disp]
+    if (md == 1) { x64_u8(ctx, disp32 & 255); }
+    else if (md == 2) { x64_u32(ctx, disp32); }
+}
+
+fn _x64_emit_sib_disp(ctx: int, reg: int, base: int, idx: int, scale: int, disp32: int) {
+    let ss: int = 0;
+    if (scale == 2) { ss = 1; }
+    else if (scale == 4) { ss = 2; }
+    else if (scale == 8) { ss = 3; }
+    let b3: int = base & 7;
+    let i3: int = (idx == 4) ? 4 : (idx & 7);
+    let r3: int = reg & 7;
+    let md: int = 2;
+    if (disp32 == 0 && b3 != 5) { md = 0; }
+    else if (disp32 >= -128 && disp32 <= 127) { md = 1; }
+    x64_u8(ctx, (md << 6) | (r3 << 3) | 4);
+    x64_u8(ctx, (ss << 6) | (i3 << 3) | b3);
+    if (md == 1) { x64_u8(ctx, disp32 & 255); }
+    else if (md == 2) { x64_u32(ctx, disp32); }
+}
+
+fn x64_mov_rm(ctx: int, dst: int, base: int, disp32: int) {
+    x64_u8(ctx, _x64_rex(1, dst, 0, base));
+    x64_u8(ctx, 0x8B);
+    _x64_emit_modrm_disp(ctx, dst, base, disp32);
+}
+
+fn x64_mov_mr(ctx: int, base: int, disp32: int, src: int) {
+    x64_u8(ctx, _x64_rex(1, src, 0, base));
+    x64_u8(ctx, 0x89);
+    _x64_emit_modrm_disp(ctx, src, base, disp32);
+}
+
+fn x64_mov32_rm(ctx: int, dst: int, base: int, disp32: int) {
+    if ((dst & 8) != 0 || (base & 8) != 0) { x64_u8(ctx, _x64_rex(0, dst, 0, base)); }
+    x64_u8(ctx, 0x8B);
+    _x64_emit_modrm_disp(ctx, dst, base, disp32);
+}
+
+fn x64_mov32_mr(ctx: int, base: int, disp32: int, src: int) {
+    if ((src & 8) != 0 || (base & 8) != 0) { x64_u8(ctx, _x64_rex(0, src, 0, base)); }
+    x64_u8(ctx, 0x89);
+    _x64_emit_modrm_disp(ctx, src, base, disp32);
+}
+
+fn x64_movzx8_rm(ctx: int, dst: int, base: int, disp32: int) {
+    if ((dst & 8) != 0 || (base & 8) != 0) { x64_u8(ctx, _x64_rex(0, dst, 0, base)); }
+    x64_u8(ctx, 0x0F); x64_u8(ctx, 0xB6);
+    _x64_emit_modrm_disp(ctx, dst, base, disp32);
+}
+
+fn x64_movzx16_rm(ctx: int, dst: int, base: int, disp32: int) {
+    if ((dst & 8) != 0 || (base & 8) != 0) { x64_u8(ctx, _x64_rex(0, dst, 0, base)); }
+    x64_u8(ctx, 0x0F); x64_u8(ctx, 0xB7);
+    _x64_emit_modrm_disp(ctx, dst, base, disp32);
+}
+
+fn x64_movsx32_rm(ctx: int, dst: int, base: int, disp32: int) {
+    x64_u8(ctx, _x64_rex(1, dst, 0, base));
+    x64_u8(ctx, 0x63);
+    _x64_emit_modrm_disp(ctx, dst, base, disp32);
+}
+
+fn x64_lea_rm(ctx: int, dst: int, base: int, disp32: int) {
+    x64_u8(ctx, _x64_rex(1, dst, 0, base));
+    x64_u8(ctx, 0x8D);
+    _x64_emit_modrm_disp(ctx, dst, base, disp32);
+}
+
+fn x64_lea_sib(ctx: int, dst: int, base: int, idx: int, scale: int, disp32: int) {
+    x64_u8(ctx, _x64_rex(1, dst, idx, base));
+    x64_u8(ctx, 0x8D);
+    _x64_emit_sib_disp(ctx, dst, base, idx, scale, disp32);
+}
+
+fn x64_and_rr(ctx: int, dst: int, src: int) {
+    x64_u8(ctx, _x64_rex(1, src, 0, dst));
+    x64_u8(ctx, 0x21);
+    x64_u8(ctx, _x64_modrr(src, dst));
+}
+
+fn x64_or_rr(ctx: int, dst: int, src: int) {
+    x64_u8(ctx, _x64_rex(1, src, 0, dst));
+    x64_u8(ctx, 0x09);
+    x64_u8(ctx, _x64_modrr(src, dst));
+}
+
+fn x64_test_rr(ctx: int, a: int, b: int) {
+    x64_u8(ctx, _x64_rex(1, b, 0, a));
+    x64_u8(ctx, 0x85);
+    x64_u8(ctx, _x64_modrr(b, a));
+}
+
+fn x64_shl_ri8(ctx: int, dst: int, imm8: int) {
+    x64_u8(ctx, _x64_rex(1, 0, 0, dst));
+    x64_u8(ctx, 0xC1);
+    x64_u8(ctx, _x64_modrr(4, dst));
+    x64_u8(ctx, imm8 & 63);
+}
+
+fn x64_shr_ri8(ctx: int, dst: int, imm8: int) {
+    x64_u8(ctx, _x64_rex(1, 0, 0, dst));
+    x64_u8(ctx, 0xC1);
+    x64_u8(ctx, _x64_modrr(5, dst));
+    x64_u8(ctx, imm8 & 63);
+}
+
+fn x64_sar_ri8(ctx: int, dst: int, imm8: int) {
+    x64_u8(ctx, _x64_rex(1, 0, 0, dst));
+    x64_u8(ctx, 0xC1);
+    x64_u8(ctx, _x64_modrr(7, dst));
+    x64_u8(ctx, imm8 & 63);
+}
+
+fn x64_imul_rr(ctx: int, dst: int, src: int) {
+    x64_u8(ctx, _x64_rex(1, dst, 0, src));
+    x64_u8(ctx, 0x0F); x64_u8(ctx, 0xAF);
+    x64_u8(ctx, _x64_modrr(dst, src));
+}
+
+fn x64_imul_rri32(ctx: int, dst: int, src: int, imm32: int) {
+    x64_u8(ctx, _x64_rex(1, dst, 0, src));
+    x64_u8(ctx, 0x69);
+    x64_u8(ctx, _x64_modrr(dst, src));
+    x64_u32(ctx, imm32);
+}
+
+fn x64_cqo(ctx: int) {
+    x64_u8(ctx, 0x48); x64_u8(ctx, 0x99);
+}
+
+fn x64_idiv_r(ctx: int, reg: int) {
+    x64_u8(ctx, _x64_rex(1, 0, 0, reg));
+    x64_u8(ctx, 0xF7);
+    x64_u8(ctx, _x64_modrr(7, reg));
+}
+
+fn x64_neg(ctx: int, reg: int) {
+    x64_u8(ctx, _x64_rex(1, 0, 0, reg));
+    x64_u8(ctx, 0xF7);
+    x64_u8(ctx, _x64_modrr(3, reg));
+}
+
+fn x64_not(ctx: int, reg: int) {
+    x64_u8(ctx, _x64_rex(1, 0, 0, reg));
+    x64_u8(ctx, 0xF7);
+    x64_u8(ctx, _x64_modrr(2, reg));
+}
+
+fn x64_bswap(ctx: int, reg: int) {
+    x64_u8(ctx, _x64_rex(1, 0, 0, reg));
+    x64_u8(ctx, 0x0F);
+    x64_u8(ctx, 0xC8 | (reg & 7));
+}
+
+fn x64_cmovcc_rr(ctx: int, cc: int, dst: int, src: int) {
+    x64_u8(ctx, _x64_rex(1, dst, 0, src));
+    x64_u8(ctx, 0x0F); x64_u8(ctx, 0x40 | (cc & 15));
+    x64_u8(ctx, _x64_modrr(dst, src));
+}
+
+fn x64_setcc_r(ctx: int, cc: int, dst: int) {
+    if ((dst & 8) != 0 || (dst & 7) >= 4) { x64_u8(ctx, _x64_rex(0, 0, 0, dst)); }
+    x64_u8(ctx, 0x0F); x64_u8(ctx, 0x90 | (cc & 15));
+    x64_u8(ctx, _x64_modrr(0, dst));
+}
+
+fn x64_lock_cmpxchg_mr(ctx: int, base: int, disp32: int, src: int) {
+    x64_u8(ctx, 0xF0);
+    x64_u8(ctx, _x64_rex(1, src, 0, base));
+    x64_u8(ctx, 0x0F); x64_u8(ctx, 0xB1);
+    _x64_emit_modrm_disp(ctx, src, base, disp32);
+}
+
+fn x64_jmp_r(ctx: int, reg: int) {
+    if ((reg & 8) != 0) { x64_u8(ctx, 0x41); }
+    x64_u8(ctx, 0xFF); x64_u8(ctx, _x64_modrr(4, reg));
+}
+
+fn x64_call_r(ctx: int, reg: int) {
+    if ((reg & 8) != 0) { x64_u8(ctx, 0x41); }
+    x64_u8(ctx, 0xFF); x64_u8(ctx, _x64_modrr(2, reg));
+}
+
+fn x64_prologue(ctx: int, stack_bytes: int) {
+    x64_push(ctx, X64_RBP);
+    x64_mov_rr(ctx, X64_RBP, X64_RSP);
+    if (stack_bytes > 0) {
+        let aligned: int = (stack_bytes + 15) & (-16);
+        x64_sub_ri32(ctx, X64_RSP, aligned);
+    }
+}
+
+fn x64_epilogue(ctx: int) {
+    x64_mov_rr(ctx, X64_RSP, X64_RBP);
+    x64_pop(ctx, X64_RBP);
+    x64_ret(ctx);
+}
+
+fn x64_align_nop(ctx: int, align: int) {
+    if (ctx <= 0 || align <= 1 || (align & (align - 1)) != 0) { return; }
+    while ((x64_len(ctx) & (align - 1)) != 0 && x64_ok(ctx) != 0) {
+        x64_nop(ctx);
+    }
+}
+
+// SSE2 scalar double operations (xmm0..xmm15 encoded as 0..15)
+fn _x64_sse_f2(ctx: int, op: int, reg: int, rm: int) {
+    x64_u8(ctx, 0xF2);
+    if ((reg & 8) != 0 || (rm & 8) != 0) { x64_u8(ctx, _x64_rex(0, reg, 0, rm)); }
+    x64_u8(ctx, 0x0F); x64_u8(ctx, op);
+    x64_u8(ctx, _x64_modrr(reg, rm));
+}
+
+fn x64_movsd_rr(ctx: int, dst: int, src: int) { _x64_sse_f2(ctx, 0x10, dst, src); }
+fn x64_addsd(ctx: int, dst: int, src: int)    { _x64_sse_f2(ctx, 0x58, dst, src); }
+fn x64_subsd(ctx: int, dst: int, src: int)    { _x64_sse_f2(ctx, 0x5C, dst, src); }
+fn x64_mulsd(ctx: int, dst: int, src: int)    { _x64_sse_f2(ctx, 0x59, dst, src); }
+fn x64_divsd(ctx: int, dst: int, src: int)    { _x64_sse_f2(ctx, 0x5E, dst, src); }
+fn x64_sqrtsd(ctx: int, dst: int, src: int)   { _x64_sse_f2(ctx, 0x51, dst, src); }
+
+fn x64_movsd_rm(ctx: int, xmm: int, base: int, disp32: int) {
+    x64_u8(ctx, 0xF2);
+    if ((xmm & 8) != 0 || (base & 8) != 0) { x64_u8(ctx, _x64_rex(0, xmm, 0, base)); }
+    x64_u8(ctx, 0x0F); x64_u8(ctx, 0x10);
+    _x64_emit_modrm_disp(ctx, xmm, base, disp32);
+}
+
+fn x64_movsd_mr(ctx: int, base: int, disp32: int, xmm: int) {
+    x64_u8(ctx, 0xF2);
+    if ((xmm & 8) != 0 || (base & 8) != 0) { x64_u8(ctx, _x64_rex(0, xmm, 0, base)); }
+    x64_u8(ctx, 0x0F); x64_u8(ctx, 0x11);
+    _x64_emit_modrm_disp(ctx, xmm, base, disp32);
+}
+
+fn x64_ucomisd(ctx: int, a: int, b: int) {
+    x64_u8(ctx, 0x66);
+    if ((a & 8) != 0 || (b & 8) != 0) { x64_u8(ctx, _x64_rex(0, a, 0, b)); }
+    x64_u8(ctx, 0x0F); x64_u8(ctx, 0x2E);
+    x64_u8(ctx, _x64_modrr(a, b));
+}
+
+fn x64_cvtsi2sd(ctx: int, xmm: int, gpr: int) {
+    x64_u8(ctx, 0xF2);
+    x64_u8(ctx, _x64_rex(1, xmm, 0, gpr));
+    x64_u8(ctx, 0x0F); x64_u8(ctx, 0x2A);
+    x64_u8(ctx, _x64_modrr(xmm, gpr));
+}
+
+fn x64_cvttsd2si(ctx: int, gpr: int, xmm: int) {
+    x64_u8(ctx, 0xF2);
+    x64_u8(ctx, _x64_rex(1, gpr, 0, xmm));
+    x64_u8(ctx, 0x0F); x64_u8(ctx, 0x2C);
+    x64_u8(ctx, _x64_modrr(gpr, xmm));
+}

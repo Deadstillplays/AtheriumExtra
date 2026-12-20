@@ -108,3 +108,208 @@ fn noise_worley2d(x: float, y: float, seed: int) -> float {
     }
     return sqrt(min_d2);
 }
+
+// --- 3D Noise, Simplex 2D/3D, Ridged Multifractal, Domain Warp & Curl ---
+
+fn noise_hash3d(ix: int, iy: int, iz: int, seed: int) -> int {
+    let h: int = (ix * 374761393) ^ (iy * 668265263) ^ (iz * 2147483647) ^ (seed * 1442695041);
+    h = (h ^ (h >>> 13)) * 1274126177;
+    return h ^ (h >>> 16);
+}
+
+fn noise_value3d(x: float, y: float, z: float, seed: int) -> float {
+    let fx0: float = floor(x); let fy0: float = floor(y); let fz0: float = floor(z);
+    let ix: int = to_int(fx0); let iy: int = to_int(fy0); let iz: int = to_int(fz0);
+    let tx: float = _noise_fade(x - fx0);
+    let ty: float = _noise_fade(y - fy0);
+    let tz: float = _noise_fade(z - fz0);
+    let s: float = 1.0 / 16777215.0;
+    let c000: float = to_float(noise_hash3d(ix,     iy,     iz,     seed) & 0xFFFFFF) * s;
+    let c100: float = to_float(noise_hash3d(ix + 1, iy,     iz,     seed) & 0xFFFFFF) * s;
+    let c010: float = to_float(noise_hash3d(ix,     iy + 1, iz,     seed) & 0xFFFFFF) * s;
+    let c110: float = to_float(noise_hash3d(ix + 1, iy + 1, iz,     seed) & 0xFFFFFF) * s;
+    let c001: float = to_float(noise_hash3d(ix,     iy,     iz + 1, seed) & 0xFFFFFF) * s;
+    let c101: float = to_float(noise_hash3d(ix + 1, iy,     iz + 1, seed) & 0xFFFFFF) * s;
+    let c011: float = to_float(noise_hash3d(ix,     iy + 1, iz + 1, seed) & 0xFFFFFF) * s;
+    let c111: float = to_float(noise_hash3d(ix + 1, iy + 1, iz + 1, seed) & 0xFFFFFF) * s;
+    let x00: float = c000 + (c100 - c000) * tx;
+    let x10: float = c010 + (c110 - c010) * tx;
+    let x01: float = c001 + (c101 - c001) * tx;
+    let x11: float = c011 + (c111 - c011) * tx;
+    let y0: float  = x00 + (x10 - x00) * ty;
+    let y1: float  = x01 + (x11 - x01) * ty;
+    return y0 + (y1 - y0) * tz;
+}
+
+fn _noise_grad3d(h: int, x: float, y: float, z: float) -> float {
+    let g: int = h & 15;
+    let u: float = (g < 8) ? x : y;
+    let v: float = (g < 4) ? y : ((g == 12 || g == 14) ? x : z);
+    let p1: float = ((g & 1) == 0) ? u : (-u);
+    let p2: float = ((g & 2) == 0) ? v : (-v);
+    return p1 + p2;
+}
+
+fn noise_perlin3d(x: float, y: float, z: float, seed: int) -> float {
+    let fx0: float = floor(x); let fy0: float = floor(y); let fz0: float = floor(z);
+    let ix: int = to_int(fx0); let iy: int = to_int(fy0); let iz: int = to_int(fz0);
+    let dx: float = x - fx0; let dy: float = y - fy0; let dz: float = z - fz0;
+    let u: float = _noise_fade(dx); let v: float = _noise_fade(dy); let w: float = _noise_fade(dz);
+
+    let n000: float = _noise_grad3d(noise_hash3d(ix,     iy,     iz,     seed), dx,       dy,       dz);
+    let n100: float = _noise_grad3d(noise_hash3d(ix + 1, iy,     iz,     seed), dx - 1.0, dy,       dz);
+    let n010: float = _noise_grad3d(noise_hash3d(ix,     iy + 1, iz,     seed), dx,       dy - 1.0, dz);
+    let n110: float = _noise_grad3d(noise_hash3d(ix + 1, iy + 1, iz,     seed), dx - 1.0, dy - 1.0, dz);
+    let n001: float = _noise_grad3d(noise_hash3d(ix,     iy,     iz + 1, seed), dx,       dy,       dz - 1.0);
+    let n101: float = _noise_grad3d(noise_hash3d(ix + 1, iy,     iz + 1, seed), dx - 1.0, dy,       dz - 1.0);
+    let n011: float = _noise_grad3d(noise_hash3d(ix,     iy + 1, iz + 1, seed), dx,       dy - 1.0, dz - 1.0);
+    let n111: float = _noise_grad3d(noise_hash3d(ix + 1, iy + 1, iz + 1, seed), dx - 1.0, dy - 1.0, dz - 1.0);
+
+    let x00: float = n000 + (n100 - n000) * u;
+    let x10: float = n010 + (n110 - n010) * u;
+    let x01: float = n001 + (n101 - n001) * u;
+    let x11: float = n011 + (n111 - n011) * u;
+    let y0: float  = x00 + (x10 - x00) * v;
+    let y1: float  = x01 + (x11 - x01) * v;
+    return y0 + (y1 - y0) * w;
+}
+
+fn noise_fbm3d(x: float, y: float, z: float, octaves: int, lacunarity: float, gain: float, seed: int) -> float {
+    let oct: int = octaves < 1 ? 1 : (octaves > 12 ? 12 : octaves);
+    let amp: float = 1.0;
+    let freq: float = 1.0;
+    let sum: float = 0.0;
+    let norm: float = 0.0;
+    for (let i: int = 0; i < oct; i += 1) {
+        sum += amp * noise_perlin3d(x * freq, y * freq, z * freq, seed + i * 1013);
+        norm += amp;
+        amp *= gain;
+        freq *= lacunarity;
+    }
+    return (norm > 0.0) ? (sum / norm) : 0.0;
+}
+
+fn noise_worley3d(x: float, y: float, z: float, seed: int) -> float {
+    let fx0: float = floor(x); let fy0: float = floor(y); let fz0: float = floor(z);
+    let ix: int = to_int(fx0); let iy: int = to_int(fy0); let iz: int = to_int(fz0);
+    let min_d2: float = 999.0;
+    for (let oz: int = -1; oz <= 1; oz += 1) {
+        for (let oy: int = -1; oy <= 1; oy += 1) {
+            for (let ox: int = -1; ox <= 1; ox += 1) {
+                let cx: int = ix + ox; let cy: int = iy + oy; let cz: int = iz + oz;
+                let h1: int = noise_hash3d(cx, cy, cz, seed);
+                let h2: int = noise_hash3d(cx, cy, cz, seed ^ 0x517CC1B7);
+                let h3: int = noise_hash3d(cx, cy, cz, seed ^ 0x9E3779B9);
+                let px: float = to_float(cx) + to_float(h1 & 0xFFFF) / 65535.0;
+                let py: float = to_float(cy) + to_float(h2 & 0xFFFF) / 65535.0;
+                let pz: float = to_float(cz) + to_float(h3 & 0xFFFF) / 65535.0;
+                let dx: float = x - px; let dy: float = y - py; let dz: float = z - pz;
+                let d2: float = dx * dx + dy * dy + dz * dz;
+                if (d2 < min_d2) { min_d2 = d2; }
+            }
+        }
+    }
+    return sqrt(min_d2);
+}
+
+fn noise_simplex2d(xin: float, yin: float, seed: int) -> float {
+    let f2: float = 0.3660254037844386;  // 0.5 * (sqrt(3) - 1)
+    let g2: float = 0.21132486540518713; // (3 - sqrt(3)) / 6
+    let s: float = (xin + yin) * f2;
+    let i: int = to_int(floor(xin + s));
+    let j: int = to_int(floor(yin + s));
+    let t: float = to_float(i + j) * g2;
+    let x0: float = xin - (to_float(i) - t);
+    let y0: float = yin - (to_float(j) - t);
+    let i1: int = (x0 > y0) ? 1 : 0;
+    let j1: int = (x0 > y0) ? 0 : 1;
+    let x1: float = x0 - to_float(i1) + g2;
+    let y1: float = y0 - to_float(j1) + g2;
+    let x2: float = x0 - 1.0 + 2.0 * g2;
+    let y2: float = y0 - 1.0 + 2.0 * g2;
+    let n0: float = 0.0; let n1: float = 0.0; let n2: float = 0.0;
+    let t0: float = 0.5 - x0 * x0 - y0 * y0;
+    if (t0 >= 0.0) { t0 *= t0; n0 = t0 * t0 * _noise_grad2d(noise_hash2d(i, j, seed), x0, y0); }
+    let t1: float = 0.5 - x1 * x1 - y1 * y1;
+    if (t1 >= 0.0) { t1 *= t1; n1 = t1 * t1 * _noise_grad2d(noise_hash2d(i + i1, j + j1, seed), x1, y1); }
+    let t2: float = 0.5 - x2 * x2 - y2 * y2;
+    if (t2 >= 0.0) { t2 *= t2; n2 = t2 * t2 * _noise_grad2d(noise_hash2d(i + 1, j + 1, seed), x2, y2); }
+    return 70.0 * (n0 + n1 + n2);
+}
+
+fn noise_simplex3d(xin: float, yin: float, zin: float, seed: int) -> float {
+    let f3: float = 1.0 / 3.0;
+    let g3: float = 1.0 / 6.0;
+    let s: float = (xin + yin + zin) * f3;
+    let i: int = to_int(floor(xin + s));
+    let j: int = to_int(floor(yin + s));
+    let k: int = to_int(floor(zin + s));
+    let t: float = to_float(i + j + k) * g3;
+    let x0: float = xin - (to_float(i) - t);
+    let y0: float = yin - (to_float(j) - t);
+    let z0: float = zin - (to_float(k) - t);
+    let i1: int = 0; let j1: int = 0; let k1: int = 0;
+    let i2: int = 0; let j2: int = 0; let k2: int = 0;
+    if (x0 >= y0) {
+        if (y0 >= z0)      { i1=1; j1=0; k1=0; i2=1; j2=1; k2=0; }
+        else if (x0 >= z0) { i1=1; j1=0; k1=0; i2=1; j2=0; k2=1; }
+        else               { i1=0; j1=0; k1=1; i2=1; j2=0; k2=1; }
+    } else {
+        if (y0 < z0)       { i1=0; j1=0; k1=1; i2=0; j2=1; k2=1; }
+        else if (x0 < z0)  { i1=0; j1=1; k1=0; i2=0; j2=1; k2=1; }
+        else               { i1=0; j1=1; k1=0; i2=1; j2=1; k2=0; }
+    }
+    let x1: float = x0 - to_float(i1) + g3; let y1: float = y0 - to_float(j1) + g3; let z1: float = z0 - to_float(k1) + g3;
+    let x2: float = x0 - to_float(i2) + 2.0*g3; let y2: float = y0 - to_float(j2) + 2.0*g3; let z2: float = z0 - to_float(k2) + 2.0*g3;
+    let x3: float = x0 - 1.0 + 3.0*g3; let y3: float = y0 - 1.0 + 3.0*g3; let z3: float = z0 - 1.0 + 3.0*g3;
+    let n0: float = 0.0; let n1: float = 0.0; let n2: float = 0.0; let n3: float = 0.0;
+    let t0: float = 0.6 - x0*x0 - y0*y0 - z0*z0;
+    if (t0 >= 0.0) { t0 *= t0; n0 = t0 * t0 * _noise_grad3d(noise_hash3d(i, j, k, seed), x0, y0, z0); }
+    let t1: float = 0.6 - x1*x1 - y1*y1 - z1*z1;
+    if (t1 >= 0.0) { t1 *= t1; n1 = t1 * t1 * _noise_grad3d(noise_hash3d(i+i1, j+j1, k+k1, seed), x1, y1, z1); }
+    let t2: float = 0.6 - x2*x2 - y2*y2 - z2*z2;
+    if (t2 >= 0.0) { t2 *= t2; n2 = t2 * t2 * _noise_grad3d(noise_hash3d(i+i2, j+j2, k+k2, seed), x2, y2, z2); }
+    let t3: float = 0.6 - x3*x3 - y3*y3 - z3*z3;
+    if (t3 >= 0.0) { t3 *= t3; n3 = t3 * t3 * _noise_grad3d(noise_hash3d(i+1, j+1, k+1, seed), x3, y3, z3); }
+    return 32.0 * (n0 + n1 + n2 + n3);
+}
+
+fn noise_ridged2d(x: float, y: float, octaves: int, lacunarity: float, gain: float, seed: int) -> float {
+    let oct: int = octaves < 1 ? 1 : (octaves > 12 ? 12 : octaves);
+    let amp: float = 1.0; let freq: float = 1.0; let sum: float = 0.0; let norm: float = 0.0;
+    for (let i: int = 0; i < oct; i += 1) {
+        let r: float = 1.0 - fabs(noise_perlin2d(x * freq, y * freq, seed + i * 1013));
+        sum += amp * (r * r);
+        norm += amp;
+        amp *= gain; freq *= lacunarity;
+    }
+    return (norm > 0.0) ? (sum / norm) : 0.0;
+}
+
+fn noise_ridged3d(x: float, y: float, z: float, octaves: int, lacunarity: float, gain: float, seed: int) -> float {
+    let oct: int = octaves < 1 ? 1 : (octaves > 12 ? 12 : octaves);
+    let amp: float = 1.0; let freq: float = 1.0; let sum: float = 0.0; let norm: float = 0.0;
+    for (let i: int = 0; i < oct; i += 1) {
+        let r: float = 1.0 - fabs(noise_perlin3d(x * freq, y * freq, z * freq, seed + i * 1013));
+        sum += amp * (r * r);
+        norm += amp;
+        amp *= gain; freq *= lacunarity;
+    }
+    return (norm > 0.0) ? (sum / norm) : 0.0;
+}
+
+fn noise_domain_warp2d(x: float, y: float, strength: float, seed: int) -> float {
+    let wx: float = noise_fbm2d(x, y, 3, 2.0, 0.5, seed ^ 0x12345);
+    let wy: float = noise_fbm2d(x + 5.2, y + 1.3, 3, 2.0, 0.5, seed ^ 0x6789A);
+    return noise_fbm2d(x + strength * wx, y + strength * wy, 4, 2.0, 0.5, seed);
+}
+
+fn noise_curl2d_x(x: float, y: float, eps: float, seed: int) -> float {
+    let e: float = (eps > 1e-6) ? eps : 1e-3;
+    return (noise_perlin2d(x, y + e, seed) - noise_perlin2d(x, y - e, seed)) / (2.0 * e);
+}
+
+fn noise_curl2d_y(x: float, y: float, eps: float, seed: int) -> float {
+    let e: float = (eps > 1e-6) ? eps : 1e-3;
+    return (noise_perlin2d(x - e, y, seed) - noise_perlin2d(x + e, y, seed)) / (2.0 * e);
+}

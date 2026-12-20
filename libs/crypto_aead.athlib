@@ -166,11 +166,14 @@ fn poly1305_final(ctx: int, out_tag16: int) {
     let g3: int = h3 + c; c = g3 >>> 26; g3 &= 0x3FFFFFF;
     let g4: int = h4 + c - (1 << 26);
 
-    // Select g if g4 >= 0 else h (mask = 0xFFFFFFFF if g4 < 0? use sign-safe arithmetic)
-    let use_g: int = (g4 >= 0) ? 1 : 0;
-    if use_g != 0 {
-        h0 = g0; h1 = g1; h2 = g2; h3 = g3; h4 = g4;
-    }
+    // Constant-time select g if g4 >= 0 else h (mask = -1 when g4 >= 0, 0 when g4 < 0)
+    let mask: int = (g4 >>> 63) - 1;
+    let nmask: int = ~mask;
+    h0 = (h0 & nmask) | (g0 & mask);
+    h1 = (h1 & nmask) | (g1 & mask);
+    h2 = (h2 & nmask) | (g2 & mask);
+    h3 = (h3 & nmask) | (g3 & mask);
+    h4 = (h4 & nmask) | (g4 & mask);
 
     // Reassemble h[0..4] (26-bit limbs) -> 4 x 32-bit words
     let f0: int = zext32(h0 | (h1 << 26));
@@ -341,4 +344,101 @@ fn hkdf_expand(prk32: int, info: int, info_len: int, out_okm: int, okm_len: int)
     mem_zero_secure(tp, 32);
     mem_zero_secure(cp, 32);
     return okm_len;
+}
+
+fn hkdf_sha256(salt: int, salt_len: int, ikm: int, ikm_len: int,
+               info: int, info_len: int, out_okm: int, okm_len: int) -> int {
+    let prk: u8[32];
+    let pp: int = prk;
+    if hkdf_extract(salt, salt_len, ikm, ikm_len, pp) != 0 { return -1; }
+    let rc: int = hkdf_expand(pp, info, info_len, out_okm, okm_len);
+    mem_zero_secure(pp, 32);
+    return rc;
+}
+
+// -------------------- XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha) --------
+
+inline fn _xc_rotl32(v: int, n: int) -> int {
+    let u: int = v & 0xFFFFFFFF;
+    return ((u << n) | (u >>> (32 - n))) & 0xFFFFFFFF;
+}
+
+inline fn _xc_rd32_le(p: int) -> int {
+    return (load8(p + 0) & 255) | ((load8(p + 1) & 255) << 8) |
+           ((load8(p + 2) & 255) << 16) | ((load8(p + 3) & 255) << 24);
+}
+
+inline fn _xc_wr32_le(p: int, v: int) {
+    store8(p + 0, v & 255);
+    store8(p + 1, (v >>> 8) & 255);
+    store8(p + 2, (v >>> 16) & 255);
+    store8(p + 3, (v >>> 24) & 255);
+}
+
+fn _xc_qr(st: int, a: int, b: int, c: int, d: int) {
+    let va: int = load64(st + a * 8);
+    let vb: int = load64(st + b * 8);
+    let vc: int = load64(st + c * 8);
+    let vd: int = load64(st + d * 8);
+    va = (va + vb) & 0xFFFFFFFF; vd = _xc_rotl32(vd ^ va, 16);
+    vc = (vc + vd) & 0xFFFFFFFF; vb = _xc_rotl32(vb ^ vc, 12);
+    va = (va + vb) & 0xFFFFFFFF; vd = _xc_rotl32(vd ^ va, 8);
+    vc = (vc + vd) & 0xFFFFFFFF; vb = _xc_rotl32(vb ^ vc, 7);
+    store64(st + a * 8, va);
+    store64(st + b * 8, vb);
+    store64(st + c * 8, vc);
+    store64(st + d * 8, vd);
+}
+
+fn hchacha20_block(key32: int, nonce16: int, out_subkey32: int) -> int {
+    if key32 == 0 || nonce16 == 0 || out_subkey32 == 0 { return -1; }
+    let st: int[16];
+    let sp: int = st;
+    st[0] = 0x61707865; st[1] = 0x3320646e; st[2] = 0x79622d32; st[3] = 0x6b206574;
+    for (let i: int = 0; i < 8; i += 1) { st[4 + i] = _xc_rd32_le(key32 + i * 4); }
+    for (let i: int = 0; i < 4; i += 1) { st[12 + i] = _xc_rd32_le(nonce16 + i * 4); }
+    for (let r: int = 0; r < 10; r += 1) {
+        _xc_qr(sp, 0, 4, 8, 12);  _xc_qr(sp, 1, 5, 9, 13);
+        _xc_qr(sp, 2, 6, 10, 14); _xc_qr(sp, 3, 7, 11, 15);
+        _xc_qr(sp, 0, 5, 10, 15); _xc_qr(sp, 1, 6, 11, 12);
+        _xc_qr(sp, 2, 7, 8, 13);  _xc_qr(sp, 3, 4, 9, 14);
+    }
+    for (let i: int = 0; i < 4; i += 1) {
+        _xc_wr32_le(out_subkey32 + i * 4, st[i]);
+        _xc_wr32_le(out_subkey32 + 16 + i * 4, st[12 + i]);
+    }
+    mem_zero_secure(sp, 128);
+    return 0;
+}
+
+fn xchacha20_poly1305_encrypt(key32: int, nonce24: int, aad: int, aad_len: int,
+                              pt: int, pt_len: int, out_ct: int, out_tag16: int) -> int {
+    if key32 == 0 || nonce24 == 0 || out_tag16 == 0 { return -1; }
+    let subkey: u8[32];
+    let n12: u8[12];
+    let skp: int = subkey;
+    let np: int = n12;
+    hchacha20_block(key32, nonce24, skp);
+    store8(np + 0, 0); store8(np + 1, 0); store8(np + 2, 0); store8(np + 3, 0);
+    mem_copy(np + 4, nonce24 + 16, 8);
+    let rc: int = aead_chacha20_poly1305_seal(skp, np, aad, aad_len, pt, pt_len, out_ct, out_tag16);
+    mem_zero_secure(skp, 32);
+    mem_zero_secure(np, 12);
+    return rc;
+}
+
+fn xchacha20_poly1305_decrypt(key32: int, nonce24: int, aad: int, aad_len: int,
+                              ct: int, ct_len: int, tag16: int, out_pt: int) -> int {
+    if key32 == 0 || nonce24 == 0 || tag16 == 0 { return -1; }
+    let subkey: u8[32];
+    let n12: u8[12];
+    let skp: int = subkey;
+    let np: int = n12;
+    hchacha20_block(key32, nonce24, skp);
+    store8(np + 0, 0); store8(np + 1, 0); store8(np + 2, 0); store8(np + 3, 0);
+    mem_copy(np + 4, nonce24 + 16, 8);
+    let rc: int = aead_chacha20_poly1305_open(skp, np, aad, aad_len, ct, ct_len, tag16, out_pt);
+    mem_zero_secure(skp, 32);
+    mem_zero_secure(np, 12);
+    return rc;
 }

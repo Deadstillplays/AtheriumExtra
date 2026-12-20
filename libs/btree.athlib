@@ -181,13 +181,26 @@ fn btree_put(bt: int, key: int, val: int) -> int {
                 store64(bt + 16, load64(bt + 16) + 1);
                 return 1;
             }
-            // Leaf is full (15 keys): check free-space before mutating
-            let free_avail: int = (load64(bt + 24) - load64(bt + 32));
-            if (load64(bt + 40) < 0 && free_avail < depth + 2) {
-                // Might need up to depth+2 nodes in worst-case full-path split
-                // If pool literally has <1 node, fail cleanly
-                if (free_avail < 1) { return -1; }
+            // Leaf is full (15 keys): verify exact required split nodes BEFORE mutating the tree.
+            let need_nodes: int = 1;
+            let sd: int = depth - 1;
+            let all_full: int = 1;
+            while (sd >= 0) {
+                if (_bt_nkeys(_bt_node(bt, path_idx[sd])) < _BT_MAX_KEYS) {
+                    all_full = 0;
+                    break;
+                }
+                need_nodes += 1;
+                sd -= 1;
             }
+            if (all_full != 0) { need_nodes += 1; }
+            let avail_nodes: int = load64(bt + 24) - load64(bt + 32);
+            let fcur: int = load64(bt + 40);
+            while (fcur >= 0 && avail_nodes < need_nodes) {
+                avail_nodes += 1;
+                fcur = load64(_bt_node(bt, fcur) + 16);
+            }
+            if (avail_nodes < need_nodes) { return -1; }
             let r_idx: int = _bt_alloc_node(bt, 1);
             if (r_idx < 0) { return -1; }
             let rnd: int = _bt_node(bt, r_idx);
@@ -571,5 +584,75 @@ fn btree_verify(bt: int) -> int {
         steps += 1;
     }
     if (seen != cnt) { return -14; }
+    return 0;
+}
+
+fn btree_height(bt: int) -> int {
+    if (_bt_valid(bt) == 0) { return 0; }
+    return load64(bt + 48);
+}
+
+fn btree_min(bt: int, out_key: int, out_val: int) -> int {
+    if (_bt_valid(bt) == 0) { return 0; }
+    let cur: int = load64(bt + 8);
+    if (cur < 0) { return 0; }
+    while (cur >= 0) {
+        let nd: int = _bt_node(bt, cur);
+        if (load64(nd + 0) != 0) {
+            if (_bt_nkeys(nd) <= 0) { return 0; }
+            if (out_key != 0) { store64(out_key, _bt_key(nd, 0)); }
+            if (out_val != 0) { store64(out_val, _bt_val(nd, 0)); }
+            return 1;
+        }
+        cur = _bt_val(nd, 0);
+    }
+    return 0;
+}
+
+fn btree_max(bt: int, out_key: int, out_val: int) -> int {
+    if (_bt_valid(bt) == 0) { return 0; }
+    let cur: int = load64(bt + 8);
+    if (cur < 0) { return 0; }
+    while (cur >= 0) {
+        let nd: int = _bt_node(bt, cur);
+        let n: int = _bt_nkeys(nd);
+        if (load64(nd + 0) != 0) {
+            if (n <= 0) { return 0; }
+            if (out_key != 0) { store64(out_key, _bt_key(nd, n - 1)); }
+            if (out_val != 0) { store64(out_val, _bt_val(nd, n - 1)); }
+            return 1;
+        }
+        cur = _bt_val(nd, n);
+    }
+    return 0;
+}
+
+// Find smallest key >= target_key. Returns 1 if found, 0 if all keys < target_key.
+fn btree_lower_bound(bt: int, target_key: int, out_key: int, out_val: int) -> int {
+    if (_bt_valid(bt) == 0) { return 0; }
+    let cur: int = load64(bt + 8);
+    while (cur >= 0) {
+        let nd: int = _bt_node(bt, cur);
+        let n: int = _bt_nkeys(nd);
+        if (load64(nd + 0) != 0) {
+            let pos: int = _bt_lower_bound(nd, n, target_key);
+            if (pos < n) {
+                if (out_key != 0) { store64(out_key, _bt_key(nd, pos)); }
+                if (out_val != 0) { store64(out_val, _bt_val(nd, pos)); }
+                return 1;
+            }
+            let nxt: int = load64(nd + 16);
+            if (nxt >= 0) {
+                let nnd: int = _bt_node(bt, nxt);
+                if (_bt_nkeys(nnd) > 0) {
+                    if (out_key != 0) { store64(out_key, _bt_key(nnd, 0)); }
+                    if (out_val != 0) { store64(out_val, _bt_val(nnd, 0)); }
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        cur = _bt_val(nd, _bt_child_pos(nd, n, target_key));
+    }
     return 0;
 }

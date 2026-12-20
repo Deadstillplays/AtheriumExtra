@@ -183,3 +183,287 @@ fn aud_encode_wav16(ab: int, dst: int, cap: int) -> int {
     }
     return total;
 }
+
+// -------------------- WAV Decoder, Stereo, Biquad IIR Filters & DSP --------------------
+
+fn _aud_rd16_le(p: int) -> int {
+    return (load8(p) & 255) | ((load8(p + 1) & 255) << 8);
+}
+
+fn _aud_rd32_le(p: int) -> int {
+    return (load8(p) & 255) | ((load8(p + 1) & 255) << 8) |
+           ((load8(p + 2) & 255) << 16) | ((load8(p + 3) & 255) << 24);
+}
+
+fn aud_decode_wav(h: int, src: int, len: int) -> int {
+    if (h == 0 || src <= 0 || len < 44) { return 0; }
+    if (_aud_rd32_le(src + 0) != 0x46464952 || _aud_rd32_le(src + 8) != 0x45564157) { return 0; }
+    let pos: int = 12;
+    let sr: int = 0; let ch: int = 0; let bits: int = 0;
+    let data_off: int = -1; let data_sz: int = 0;
+    while (pos + 8 <= len) {
+        let cid: int = _aud_rd32_le(src + pos);
+        let csz: int = _aud_rd32_le(src + pos + 4);
+        if (csz < 0 || pos + 8 + csz > len) { break; }
+        if (cid == 0x20746D66 && csz >= 16) { // "fmt "
+            let fmt: int = _aud_rd16_le(src + pos + 8);
+            ch = _aud_rd16_le(src + pos + 10);
+            sr = _aud_rd32_le(src + pos + 12);
+            bits = _aud_rd16_le(src + pos + 22);
+            if (fmt != 1 || (ch != 1 && ch != 2) || bits != 16 || sr < 1000) { return 0; }
+        } else if (cid == 0x61746164) { // "data"
+            data_off = pos + 8; data_sz = csz; break;
+        }
+        pos += 8 + csz + (csz & 1);
+    }
+    if (data_off < 0 || sr <= 0 || ch <= 0) { return 0; }
+    let frames: int = data_sz / (ch * 2);
+    if (frames <= 0) { return 0; }
+    let ab: int = aud_new(h, sr, frames);
+    if (ab == 0) { return 0; }
+    let buf: int = load64(ab + 16);
+    for (let i: int = 0; i < frames; i += 1) {
+        if (ch == 1) {
+            let v: int = _aud_rd16_le(src + data_off + i * 2);
+            if (v >= 32768) { v -= 65536; }
+            store_f64(buf + i * 8, to_float(v) / 32768.0);
+        } else {
+            let l: int = _aud_rd16_le(src + data_off + i * 4);
+            let r: int = _aud_rd16_le(src + data_off + i * 4 + 2);
+            if (l >= 32768) { l -= 65536; }
+            if (r >= 32768) { r -= 65536; }
+            store_f64(buf + i * 8, 0.5 * to_float(l + r) / 32768.0);
+        }
+    }
+    return ab;
+}
+
+const AUD_STEREO_MAGIC: int = 0x41554453;
+
+fn aud_new_stereo(h: int, sample_rate: int, n_frames: int) -> int {
+    if (h == 0 || n_frames <= 0) { return 0; }
+    let sr: int = sample_rate < 1000 ? 44100 : sample_rate;
+    let st: int = heap_alloc(h, 32);
+    if (st == 0) { return 0; }
+    let buf: int = heap_alloc(h, n_frames * 16);
+    if (buf == 0) { heap_free(h, st); return 0; }
+    mem_fill(buf, n_frames * 16, 0);
+    store64(st + 0, sr);
+    store64(st + 8, n_frames);
+    store64(st + 16, buf);
+    store64(st + 24, AUD_STEREO_MAGIC);
+    return st;
+}
+
+fn aud_stereo_free(h: int, st: int) {
+    if (st == 0) { return; }
+    let b: int = load64(st + 16);
+    if (b != 0) { heap_free(h, b); }
+    heap_free(h, st);
+}
+
+// Equal-power stereo pan from mono AudioBuf (-1.0 left .. 0.0 center .. +1.0 right)
+fn aud_pan(mono_ab: int, stereo_st: int, pan: float) {
+    if (mono_ab == 0 || stereo_st == 0 || load64(stereo_st + 24) != AUD_STEREO_MAGIC) { return; }
+    let n: int = load64(mono_ab + 8);
+    let nf: int = load64(stereo_st + 8);
+    if (nf < n) { n = nf; }
+    let mb: int = load64(mono_ab + 16);
+    let sb: int = load64(stereo_st + 16);
+    let p: float = clampf(pan, -1.0, 1.0);
+    let ang: float = (p + 1.0) * 0.7853981633974483; // (pan+1)*pi/4
+    let gl: float = cos(ang);
+    let gr: float = sin(ang);
+    for (let i: int = 0; i < n; i += 1) {
+        let s: float = load_f64(mb + i * 8);
+        store_f64(sb + (i * 2) * 8,     load_f64(sb + (i * 2) * 8)     + s * gl);
+        store_f64(sb + (i * 2 + 1) * 8, load_f64(sb + (i * 2 + 1) * 8) + s * gr);
+    }
+}
+
+fn aud_encode_wav16_stereo(stereo_st: int, dst: int, cap: int) -> int {
+    if (stereo_st == 0 || dst == 0 || load64(stereo_st + 24) != AUD_STEREO_MAGIC) { return -1; }
+    let sr: int = load64(stereo_st + 0);
+    let nf: int = load64(stereo_st + 8);
+    let data_bytes: int = nf * 4;
+    let total: int = 44 + data_bytes;
+    if (cap < total) { return -1; }
+    store8(dst+0,82); store8(dst+1,73); store8(dst+2,70); store8(dst+3,70);
+    _aud_st32_le(dst+4, 36 + data_bytes);
+    store8(dst+8,87); store8(dst+9,65); store8(dst+10,86); store8(dst+11,69);
+    store8(dst+12,102); store8(dst+13,109); store8(dst+14,116); store8(dst+15,32);
+    _aud_st32_le(dst+16, 16); _aud_st16_le(dst+20, 1); _aud_st16_le(dst+22, 2);
+    _aud_st32_le(dst+24, sr); _aud_st32_le(dst+28, sr * 4);
+    _aud_st16_le(dst+32, 4);  _aud_st16_le(dst+34, 16);
+    store8(dst+36,100); store8(dst+37,97); store8(dst+38,116); store8(dst+39,97);
+    _aud_st32_le(dst+40, data_bytes);
+    let sb: int = load64(stereo_st + 16);
+    for (let i: int = 0; i < nf * 2; i += 1) {
+        let s: float = clampf(load_f64(sb + i * 8), -1.0, 1.0);
+        let q: int = to_int(round(s * 32767.0));
+        if (q > 32767) { q = 32767; }
+        if (q < -32768) { q = -32768; }
+        _aud_st16_le(dst + 44 + i * 2, q & 0xFFFF);
+    }
+    return total;
+}
+
+// Biquad IIR Filter (64 bytes): b0, b1, b2, a1, a2, z1, z2, reserved
+struct BiquadFilter {
+    b0: float, b1: float, b2: float,
+    a1: float, a2: float,
+    z1: float, z2: float,
+    pad: float
+}
+
+fn biquad_lowpass(bq: *BiquadFilter, sr: float, freq: float, q: float) {
+    let w0: float = (6.283185307179586 * freq) / sr;
+    let c: float = cos(w0);
+    let alpha: float = sin(w0) / (2.0 * q);
+    let a0: float = 1.0 + alpha;
+    bq.b0 = ((1.0 - c) * 0.5) / a0;
+    bq.b1 = (1.0 - c) / a0;
+    bq.b2 = bq.b0;
+    bq.a1 = (-2.0 * c) / a0;
+    bq.a2 = (1.0 - alpha) / a0;
+    bq.z1 = 0.0; bq.z2 = 0.0;
+}
+
+fn biquad_highpass(bq: *BiquadFilter, sr: float, freq: float, q: float) {
+    let w0: float = (6.283185307179586 * freq) / sr;
+    let c: float = cos(w0);
+    let alpha: float = sin(w0) / (2.0 * q);
+    let a0: float = 1.0 + alpha;
+    bq.b0 = ((1.0 + c) * 0.5) / a0;
+    bq.b1 = (0.0 - (1.0 + c)) / a0;
+    bq.b2 = bq.b0;
+    bq.a1 = (-2.0 * c) / a0;
+    bq.a2 = (1.0 - alpha) / a0;
+    bq.z1 = 0.0; bq.z2 = 0.0;
+}
+
+fn biquad_bandpass(bq: *BiquadFilter, sr: float, freq: float, q: float) {
+    let w0: float = (6.283185307179586 * freq) / sr;
+    let c: float = cos(w0);
+    let alpha: float = sin(w0) / (2.0 * q);
+    let a0: float = 1.0 + alpha;
+    bq.b0 = alpha / a0;
+    bq.b1 = 0.0;
+    bq.b2 = (0.0 - alpha) / a0;
+    bq.a1 = (-2.0 * c) / a0;
+    bq.a2 = (1.0 - alpha) / a0;
+    bq.z1 = 0.0; bq.z2 = 0.0;
+}
+
+fn biquad_peaking_eq(bq: *BiquadFilter, sr: float, freq: float, q: float, gain_db: float) {
+    let a: float = pow(10.0, gain_db / 40.0);
+    let w0: float = (6.283185307179586 * freq) / sr;
+    let c: float = cos(w0);
+    let alpha: float = sin(w0) / (2.0 * q);
+    let a0: float = 1.0 + alpha / a;
+    bq.b0 = (1.0 + alpha * a) / a0;
+    bq.b1 = (-2.0 * c) / a0;
+    bq.b2 = (1.0 - alpha * a) / a0;
+    bq.a1 = (-2.0 * c) / a0;
+    bq.a2 = (1.0 - alpha / a) / a0;
+    bq.z1 = 0.0; bq.z2 = 0.0;
+}
+
+fn biquad_process(bq: *BiquadFilter, ab: int) {
+    if (bq == 0 || ab == 0) { return; }
+    let n: int = load64(ab + 8);
+    let buf: int = load64(ab + 16);
+    let b0: float = bq.b0; let b1: float = bq.b1; let b2: float = bq.b2;
+    let a1: float = bq.a1; let a2: float = bq.a2;
+    let z1: float = bq.z1; let z2: float = bq.z2;
+    for (let i: int = 0; i < n; i += 1) {
+        let x: float = load_f64(buf + i * 8);
+        let y: float = b0 * x + z1;
+        z1 = b1 * x - a1 * y + z2;
+        z2 = b2 * x - a2 * y;
+        store_f64(buf + i * 8, y);
+    }
+    bq.z1 = z1; bq.z2 = z2;
+}
+
+fn aud_soft_clip(ab: int, drive: float) {
+    if (ab == 0) { return; }
+    let n: int = load64(ab + 8);
+    let buf: int = load64(ab + 16);
+    for (let i: int = 0; i < n; i += 1) {
+        let x: float = load_f64(buf + i * 8) * drive;
+        // Fast rational tanh approximant (Pade [3/2]): x*(27+x^2)/(27+9*x^2), smooth C1 saturated to [-1,1]
+        let x2: float = x * x;
+        let y: float = (fabs(x) > 3.0) ? ((x >= 0.0) ? 1.0 : -1.0) : (x * (27.0 + x2) / (27.0 + 9.0 * x2));
+        store_f64(buf + i * 8, y);
+    }
+}
+
+fn aud_normalize(ab: int, target_peak: float) {
+    let pk: float = aud_peak(ab);
+    if (pk > 1e-9) { aud_scale(ab, target_peak / pk); }
+}
+
+fn aud_rms(ab: int) -> float {
+    if (ab == 0) { return 0.0; }
+    let n: int = load64(ab + 8);
+    if (n <= 0) { return 0.0; }
+    let buf: int = load64(ab + 16);
+    let s: float = 0.0;
+    for (let i: int = 0; i < n; i += 1) {
+        let v: float = load_f64(buf + i * 8);
+        s += v * v;
+    }
+    return sqrt(s / to_float(n));
+}
+
+fn aud_delay_line(ab: int, delay_samples: int, feedback: float, wet: float) {
+    if (ab == 0 || delay_samples <= 0) { return; }
+    let n: int = load64(ab + 8);
+    let buf: int = load64(ab + 16);
+    let fb: float = clampf(feedback, -0.95, 0.95);
+    let w: float = clampf(wet, 0.0, 1.0);
+    for (let i: int = delay_samples; i < n; i += 1) {
+        let dry: float = load_f64(buf + i * 8);
+        let del: float = load_f64(buf + (i - delay_samples) * 8);
+        store_f64(buf + i * 8, dry * (1.0 - w) + (dry + fb * del) * w);
+    }
+}
+
+fn aud_resample_linear(h: int, ab: int, new_rate: int) -> int {
+    if (h == 0 || ab == 0 || new_rate < 1000) { return 0; }
+    let old_sr: int = load64(ab + 0);
+    let old_n: int  = load64(ab + 8);
+    let new_n: int  = (old_n * new_rate) / old_sr;
+    if (new_n < 1) { new_n = 1; }
+    let out: int = aud_new(h, new_rate, new_n);
+    if (out == 0) { return 0; }
+    let sb: int = load64(ab + 16);
+    let db: int = load64(out + 16);
+    let ratio: float = to_float(old_sr) / to_float(new_rate);
+    for (let i: int = 0; i < new_n; i += 1) {
+        let pos: float = to_float(i) * ratio;
+        let idx: int = to_int(floor(pos));
+        let f: float = pos - to_float(idx);
+        let v0: float = (idx >= 0 && idx < old_n) ? load_f64(sb + idx * 8) : 0.0;
+        let v1: float = (idx + 1 < old_n) ? load_f64(sb + (idx + 1) * 8) : v0;
+        store_f64(db + i * 8, v0 + (v1 - v0) * f);
+    }
+    return out;
+}
+
+fn aud_add_noise(ab: int, amp: float, seed: int) {
+    if (ab == 0) { return; }
+    let n: int = load64(ab + 8);
+    let buf: int = load64(ab + 16);
+    let st: int = (seed == 0) ? 0x9E3779B97F4A7C15 : seed;
+    for (let i: int = 0; i < n; i += 1) {
+        st ^= st << 13; st ^= st >>> 7; st ^= st << 17;
+        let u: float = (to_float(st & 0xFFFFFFFF) / 2147483647.5) - 1.0;
+        store_f64(buf + i * 8, load_f64(buf + i * 8) + amp * u);
+    }
+}
+
+fn aud_midi_to_hz(midi_note: int) -> float {
+    return 440.0 * pow(2.0, to_float(midi_note - 69) / 12.0);
+}

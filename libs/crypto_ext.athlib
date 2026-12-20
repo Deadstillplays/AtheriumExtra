@@ -1,0 +1,1180 @@
+// crypto_ext.athlib — Modern Cryptography Suite (SHA-512/384, HMAC-SHA512, BLAKE3,
+// AES-128/256 + CTR + GCM, PBKDF2-HMAC-SHA256, X25519 ECDH, Ed25519 Signatures).
+// Pure-Atherium, zero C dependencies, constant-time critical paths, 5-engine & WATH bit-exact.
+
+use crypto;
+
+// ============================================================================
+// Common Constant-Time & Endianness Helpers
+// ============================================================================
+
+inline fn _ce_rotr64(x: int, n: int) -> int {
+    return (x >>> n) | (x << (64 - n));
+}
+
+inline fn _ce_rotr32(x: int, n: int) -> int {
+    let u: int = x & 0xFFFFFFFF;
+    return ((u >>> n) | (u << (32 - n))) & 0xFFFFFFFF;
+}
+
+inline fn _ce_rd32_be(p: int) -> int {
+    return ((load8(p) & 255) << 24) | ((load8(p + 1) & 255) << 16) |
+           ((load8(p + 2) & 255) << 8) | (load8(p + 3) & 255);
+}
+
+inline fn _ce_wr32_be(p: int, v: int) {
+    store8(p + 0, (v >>> 24) & 255); store8(p + 1, (v >>> 16) & 255);
+    store8(p + 2, (v >>> 8) & 255);  store8(p + 3, v & 255);
+}
+
+inline fn _ce_rd32_le(p: int) -> int {
+    return (load8(p) & 255) | ((load8(p + 1) & 255) << 8) |
+           ((load8(p + 2) & 255) << 16) | ((load8(p + 3) & 255) << 24);
+}
+
+inline fn _ce_wr32_le(p: int, v: int) {
+    store8(p + 0, v & 255);         store8(p + 1, (v >>> 8) & 255);
+    store8(p + 2, (v >>> 16) & 255); store8(p + 3, (v >>> 24) & 255);
+}
+
+inline fn _ce_rd64_be(p: int) -> int {
+    return (_ce_rd32_be(p) << 32) | (_ce_rd32_be(p + 4) & 0xFFFFFFFF);
+}
+
+inline fn _ce_wr64_be(p: int, v: int) {
+    _ce_wr32_be(p, v >>> 32);
+    _ce_wr32_be(p + 4, v);
+}
+
+// Arithmetic right shift without triggering -Wshift-sign
+inline fn _ce_asr64(x: int, sh: int) -> int {
+    return (x >= 0) ? (x >>> sh) : ((x >>> sh) | ((-1) << (64 - sh)));
+}
+
+// ============================================================================
+// 1. FIPS 180-4 SHA-512, SHA-384 & HMAC-SHA512
+// ============================================================================
+// Context (216 bytes): +0..63 H[0..7], +64 total_bytes, +72 buf[128], +200 buf_len
+
+const SHA512_CTX_BYTES: int = 216;
+
+const _SHA512_K: int[80] = [
+    0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+    0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+    0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+    0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+    0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+    0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+    0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+    0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+    0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+    0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+    0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+    0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+    0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+    0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+    0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+    0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+    0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+    0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+    0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+    0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817
+];
+
+fn _sha512_compress(ctx: int, blk: int) {
+    let w: int[80];
+    for (let i: int = 0; i < 16; i += 1) { w[i] = _ce_rd64_be(blk + i * 8); }
+    for (let i: int = 16; i < 80; i += 1) {
+        let x0: int = w[i - 15];
+        let x1: int = w[i - 2];
+        let s0: int = _ce_rotr64(x0, 1) ^ _ce_rotr64(x0, 8) ^ (x0 >>> 7);
+        let s1: int = _ce_rotr64(x1, 19) ^ _ce_rotr64(x1, 61) ^ (x1 >>> 6);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    let a: int = load64(ctx + 0);  let b: int = load64(ctx + 8);
+    let c: int = load64(ctx + 16); let d: int = load64(ctx + 24);
+    let e: int = load64(ctx + 32); let f: int = load64(ctx + 40);
+    let g: int = load64(ctx + 48); let h: int = load64(ctx + 56);
+    for (let i: int = 0; i < 80; i += 1) {
+        let S1: int = _ce_rotr64(e, 14) ^ _ce_rotr64(e, 18) ^ _ce_rotr64(e, 41);
+        let ch: int = (e & f) ^ ((~e) & g);
+        let t1: int = h + S1 + ch + _SHA512_K[i] + w[i];
+        let S0: int = _ce_rotr64(a, 28) ^ _ce_rotr64(a, 34) ^ _ce_rotr64(a, 39);
+        let mj: int = (a & b) ^ (a & c) ^ (b & c);
+        let t2: int = S0 + mj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    store64(ctx + 0,  load64(ctx + 0)  + a); store64(ctx + 8,  load64(ctx + 8)  + b);
+    store64(ctx + 16, load64(ctx + 16) + c); store64(ctx + 24, load64(ctx + 24) + d);
+    store64(ctx + 32, load64(ctx + 32) + e); store64(ctx + 40, load64(ctx + 40) + f);
+    store64(ctx + 48, load64(ctx + 48) + g); store64(ctx + 56, load64(ctx + 56) + h);
+}
+
+fn sha512_init(ctx: int) {
+    if (ctx == 0) { return; }
+    store64(ctx + 0,  0x6a09e667f3bcc908); store64(ctx + 8,  0xbb67ae8584caa73b);
+    store64(ctx + 16, 0x3c6ef372fe94f82b); store64(ctx + 24, 0xa54ff53a5f1d36f1);
+    store64(ctx + 32, 0x510e527fade682d1); store64(ctx + 40, 0x9b05688c2b3e6c1f);
+    store64(ctx + 48, 0x1f83d9abfb41bd6b); store64(ctx + 56, 0x5be0cd19137e2179);
+    store64(ctx + 64, 0);
+    store64(ctx + 200, 0);
+}
+
+fn sha384_init(ctx: int) {
+    if (ctx == 0) { return; }
+    store64(ctx + 0,  0xcbbb9d5dc1059ed8); store64(ctx + 8,  0x629a292a367cd507);
+    store64(ctx + 16, 0x9159015a3070dd17); store64(ctx + 24, 0x152fecd8f70e5939);
+    store64(ctx + 32, 0x67332667ffc00b31); store64(ctx + 40, 0x8eb44a8768581511);
+    store64(ctx + 48, 0xdb0c2e0d64f98fa7); store64(ctx + 56, 0x47b5481dbefa4fa4);
+    store64(ctx + 64, 0);
+    store64(ctx + 200, 0);
+}
+
+fn sha512_update(ctx: int, ptr: int, len: int) {
+    if (ctx == 0 || len <= 0 || ptr == 0) { return; }
+    store64(ctx + 64, load64(ctx + 64) + len);
+    let blen: int = load64(ctx + 200);
+    let bptr: int = ctx + 72;
+    let off: int = 0;
+    if (blen > 0) {
+        let take: int = 128 - blen;
+        if (take > len) { take = len; }
+        mem_copy(bptr + blen, ptr, take);
+        blen += take; off += take;
+        if (blen == 128) { _sha512_compress(ctx, bptr); blen = 0; }
+    }
+    while (off + 128 <= len) {
+        _sha512_compress(ctx, ptr + off);
+        off += 128;
+    }
+    if (off < len) {
+        let rem: int = len - off;
+        mem_copy(bptr, ptr + off, rem);
+        blen = rem;
+    }
+    store64(ctx + 200, blen);
+}
+
+fn sha512_final(ctx: int, out64: int) {
+    if (ctx == 0 || out64 == 0) { return; }
+    let blen: int = load64(ctx + 200);
+    let bptr: int = ctx + 72;
+    let total_bytes: int = load64(ctx + 64);
+    store8(bptr + blen, 0x80);
+    blen += 1;
+    if (blen > 112) {
+        while (blen < 128) { store8(bptr + blen, 0); blen += 1; }
+        _sha512_compress(ctx, bptr);
+        blen = 0;
+    }
+    while (blen < 112) { store8(bptr + blen, 0); blen += 1; }
+    _ce_wr64_be(bptr + 112, total_bytes >>> 61);
+    _ce_wr64_be(bptr + 120, total_bytes << 3);
+    _sha512_compress(ctx, bptr);
+    for (let i: int = 0; i < 8; i += 1) { _ce_wr64_be(out64 + i * 8, load64(ctx + i * 8)); }
+}
+
+fn sha512_one_shot(ptr: int, len: int, out64: int) {
+    let ctx: u8[216];
+    let cp: int = ctx;
+    sha512_init(cp);
+    sha512_update(cp, ptr, len);
+    sha512_final(cp, out64);
+    mem_zero_secure(cp, 216);
+}
+
+fn sha384_one_shot(ptr: int, len: int, out48: int) {
+    let ctx: u8[216]; let full: u8[64];
+    let cp: int = ctx; let fp: int = full;
+    sha384_init(cp);
+    sha512_update(cp, ptr, len);
+    sha512_final(cp, fp);
+    mem_copy(out48, fp, 48);
+    mem_zero_secure(cp, 216); mem_zero_secure(fp, 64);
+}
+
+fn hmac_sha512(key: int, key_len: int, msg: int, msg_len: int, out64: int) {
+    if (out64 == 0) { return; }
+    let kblk: u8[128]; let ipad: u8[128]; let opad: u8[128];
+    let inner: u8[64]; let ctx: u8[216];
+    let kp: int = kblk; let ip: int = ipad; let op: int = opad;
+    let ih: int = inner; let cp: int = ctx;
+    mem_fill(kp, 128, 0);
+    if (key_len > 128) {
+        sha512_one_shot(key, key_len, kp);
+    } else if (key_len > 0 && key != 0) {
+        mem_copy(kp, key, key_len);
+    }
+    for (let i: int = 0; i < 128; i += 1) {
+        let kb: int = load8(kp + i) & 255;
+        store8(ip + i, kb ^ 0x36);
+        store8(op + i, kb ^ 0x5c);
+    }
+    sha512_init(cp);
+    sha512_update(cp, ip, 128);
+    if (msg_len > 0 && msg != 0) { sha512_update(cp, msg, msg_len); }
+    sha512_final(cp, ih);
+    sha512_init(cp);
+    sha512_update(cp, op, 128);
+    sha512_update(cp, ih, 64);
+    sha512_final(cp, out64);
+    mem_zero_secure(kp, 128); mem_zero_secure(ip, 128); mem_zero_secure(op, 128);
+    mem_zero_secure(ih, 64);  mem_zero_secure(cp, 216);
+}
+
+// ============================================================================
+// 2. BLAKE3 Cryptographic Hash & XOF (Keyed + DeriveKey)
+// ============================================================================
+
+const _B3_IV: int[8] = [
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19
+];
+const _B3_MSG_PERM: int[16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+
+fn _b3_g(st: int, a: int, b: int, c: int, d: int, mx: int, my: int) {
+    let va: int = load64(st+a*8); let vb: int = load64(st+b*8);
+    let vc: int = load64(st+c*8); let vd: int = load64(st+d*8);
+    va = (va + vb + mx) & 0xFFFFFFFF; vd = _ce_rotr32(vd ^ va, 16);
+    vc = (vc + vd) & 0xFFFFFFFF;      vb = _ce_rotr32(vb ^ vc, 12);
+    va = (va + vb + my) & 0xFFFFFFFF; vd = _ce_rotr32(vd ^ va, 8);
+    vc = (vc + vd) & 0xFFFFFFFF;      vb = _ce_rotr32(vb ^ vc, 7);
+    store64(st+a*8, va); store64(st+b*8, vb); store64(st+c*8, vc); store64(st+d*8, vd);
+}
+
+fn _b3_compress(cv8: int, block64: int, blen: int, ctr: int, flags: int, out16: int) {
+    let m: int[16]; let st: int[16];
+    let sp: int = st;
+    for (let i: int = 0; i < 16; i += 1) { m[i] = _ce_rd32_le(block64 + i * 4); }
+    for (let i: int = 0; i < 8; i += 1)  { st[i] = load64(cv8 + i * 8); }
+    st[8]  = _B3_IV[0]; st[9]  = _B3_IV[1]; st[10] = _B3_IV[2]; st[11] = _B3_IV[3];
+    st[12] = ctr & 0xFFFFFFFF;
+    st[13] = (ctr >>> 32) & 0xFFFFFFFF;
+    st[14] = blen & 0xFFFFFFFF;
+    st[15] = flags & 0xFFFFFFFF;
+
+    for (let r: int = 0; r < 7; r += 1) {
+        _b3_g(sp, 0, 4, 8,  12, m[0],  m[1]);
+        _b3_g(sp, 1, 5, 9,  13, m[2],  m[3]);
+        _b3_g(sp, 2, 6, 10, 14, m[4],  m[5]);
+        _b3_g(sp, 3, 7, 11, 15, m[6],  m[7]);
+        _b3_g(sp, 0, 5, 10, 15, m[8],  m[9]);
+        _b3_g(sp, 1, 6, 11, 12, m[10], m[11]);
+        _b3_g(sp, 2, 7, 8,  13, m[12], m[13]);
+        _b3_g(sp, 3, 4, 9,  14, m[14], m[15]);
+        if (r < 6) {
+            let pm: int[16];
+            for (let i: int = 0; i < 16; i += 1) { pm[i] = m[_B3_MSG_PERM[i]]; }
+            for (let i: int = 0; i < 16; i += 1) { m[i] = pm[i]; }
+        }
+    }
+    for (let i: int = 0; i < 8; i += 1) {
+        store64(out16 + i * 8, st[i] ^ st[i + 8]);
+        store64(out16 + (i + 8) * 8, st[i + 8] ^ load64(cv8 + i * 8));
+    }
+}
+
+fn _b3_chunk_cv(key8: int, ptr: int, len: int, chunk_idx: int, flags: int, out_cv8: int) {
+    let cv: int[8]; let blk: u8[64]; let out16: int[16];
+    for (let i: int = 0; i < 8; i += 1) { cv[i] = load64(key8 + i * 8); }
+    let cp: int = cv; let bp: int = blk; let op: int = out16;
+    let off: int = 0;
+    let n_blks: int = (len == 0) ? 1 : ((len + 63) / 64);
+    for (let b: int = 0; b < n_blks; b += 1) {
+        let take: int = len - off;
+        if (take > 64) { take = 64; }
+        if (take < 0)  { take = 0; }
+        mem_fill(bp, 64, 0);
+        if (take > 0) { mem_copy(bp, ptr + off, take); }
+        let fl: int = flags;
+        if (b == 0) { fl = fl | 1; }             // CHUNK_START
+        if (b == n_blks - 1) { fl = fl | 2; }    // CHUNK_END
+        _b3_compress(cp, bp, take, chunk_idx, fl, op);
+        for (let i: int = 0; i < 8; i += 1) { cv[i] = out16[i]; }
+        off += take;
+    }
+    for (let i: int = 0; i < 8; i += 1) { store64(out_cv8 + i * 8, cv[i]); }
+}
+
+fn _b3_hash_with_key(key8: int, flags: int, msg: int, len: int, out: int, out_len: int) {
+    if (out == 0 || out_len < 0) { return; }
+    if (out_len == 0) { return; }
+    let n_chunks: int = (len <= 1024) ? 1 : ((len + 1023) / 1024);
+    if (n_chunks == 1) {
+        // Single chunk: final block gets ROOT flag (8) directly for XOF output
+        let cv: int[8]; let blk: u8[64]; let out16: int[16];
+        for (let i: int = 0; i < 8; i += 1) { cv[i] = load64(key8 + i * 8); }
+        let cp: int = cv; let bp: int = blk; let op: int = out16;
+        let off: int = 0;
+        let n_blks: int = (len == 0) ? 1 : ((len + 63) / 64);
+        for (let b: int = 0; b < n_blks - 1; b += 1) {
+            mem_copy(bp, msg + off, 64);
+            let fl: int = flags | ((b == 0) ? 1 : 0);
+            _b3_compress(cp, bp, 64, 0, fl, op);
+            for (let i: int = 0; i < 8; i += 1) { cv[i] = out16[i]; }
+            off += 64;
+        }
+        let rem: int = len - off;
+        mem_fill(bp, 64, 0);
+        if (rem > 0) { mem_copy(bp, msg + off, rem); }
+        let fl_last: int = flags | ((n_blks == 1) ? 1 : 0) | 2 | 8; // ROOT
+        let out_off: int = 0;
+        let out_ctr: int = 0;
+        while (out_off < out_len) {
+            _b3_compress(cp, bp, rem, out_ctr, fl_last, op);
+            let take: int = out_len - out_off;
+            if (take > 64) { take = 64; }
+            for (let w: int = 0; w < 16 && w * 4 < take; w += 1) {
+                let b4: u8[4]; _ce_wr32_le(b4, out16[w]);
+                let bt: int = take - w * 4; if (bt > 4) { bt = 4; }
+                mem_copy(out + out_off + w * 4, b4, bt);
+            }
+            out_off += take; out_ctr += 1;
+        }
+        return;
+    }
+
+    // Multi-chunk Merkle stack (depth up to 54 handles > 2^60 bytes)
+    let stk: int[432]; // 54 * 8 words
+    let stk_sp: int = 0;
+    for (let ci: int = 0; ci < n_chunks - 1; ci += 1) {
+        let clen: int = 1024;
+        _b3_chunk_cv(key8, msg + ci * 1024, clen, ci, flags, stk + stk_sp * 64);
+        stk_sp += 1;
+        let total: int = ci + 1;
+        while ((total & 1) == 0) {
+            let pblk: u8[64]; let op: int[16];
+            for (let w: int = 0; w < 8; w += 1) {
+                _ce_wr32_le(pblk + w * 4,       stk[(stk_sp - 2) * 8 + w]);
+                _ce_wr32_le(pblk + 32 + w * 4,  stk[(stk_sp - 1) * 8 + w]);
+            }
+            _b3_compress(key8, pblk, 64, 0, flags | 4, op); // PARENT
+            stk_sp -= 1;
+            for (let w: int = 0; w < 8; w += 1) { stk[(stk_sp - 1) * 8 + w] = op[w]; }
+            total = total >>> 1;
+        }
+    }
+    // Push last chunk and merge entire stack, marking top parent with ROOT
+    let last_off: int = (n_chunks - 1) * 1024;
+    _b3_chunk_cv(key8, msg + last_off, len - last_off, n_chunks - 1, flags, stk + stk_sp * 64);
+    stk_sp += 1;
+    while (stk_sp > 2) {
+        let pblk: u8[64]; let op: int[16];
+        for (let w: int = 0; w < 8; w += 1) {
+            _ce_wr32_le(pblk + w * 4,       stk[(stk_sp - 2) * 8 + w]);
+            _ce_wr32_le(pblk + 32 + w * 4,  stk[(stk_sp - 1) * 8 + w]);
+        }
+        _b3_compress(key8, pblk, 64, 0, flags | 4, op);
+        stk_sp -= 1;
+        for (let w: int = 0; w < 8; w += 1) { stk[(stk_sp - 1) * 8 + w] = op[w]; }
+    }
+    let root_blk: u8[64]; let op: int[16];
+    for (let w: int = 0; w < 8; w += 1) {
+        _ce_wr32_le(root_blk + w * 4,      stk[w]);
+        _ce_wr32_le(root_blk + 32 + w * 4, stk[8 + w]);
+    }
+    let out_off: int = 0;
+    let out_ctr: int = 0;
+    while (out_off < out_len) {
+        _b3_compress(key8, root_blk, 64, out_ctr, flags | 4 | 8, op);
+        let take: int = out_len - out_off;
+        if (take > 64) { take = 64; }
+        for (let w: int = 0; w < 16 && w * 4 < take; w += 1) {
+            let b4: u8[4]; _ce_wr32_le(b4, op[w]);
+            let bt: int = take - w * 4; if (bt > 4) { bt = 4; }
+            mem_copy(out + out_off + w * 4, b4, bt);
+        }
+        out_off += take; out_ctr += 1;
+    }
+}
+
+fn blake3_hash(msg: int, len: int, out: int, out_len: int) {
+    let iv: int[8];
+    for (let i: int = 0; i < 8; i += 1) { iv[i] = _B3_IV[i]; }
+    _b3_hash_with_key(iv, 0, msg, len, out, out_len);
+}
+
+fn blake3_keyed(key32: int, msg: int, len: int, out: int, out_len: int) {
+    if (key32 == 0) { return; }
+    let kw: int[8];
+    for (let i: int = 0; i < 8; i += 1) { kw[i] = _ce_rd32_le(key32 + i * 4); }
+    _b3_hash_with_key(kw, 16, msg, len, out, out_len); // KEYED_HASH = 16
+    mem_zero_secure(kw, 64);
+}
+
+fn blake3_derive_key(ctx_ptr: int, ctx_len: int, ikm: int, ikm_len: int, out: int, out_len: int) {
+    let iv: int[8];
+    for (let i: int = 0; i < 8; i += 1) { iv[i] = _B3_IV[i]; }
+    let ctx_key: u8[32];
+    _b3_hash_with_key(iv, 32, ctx_ptr, ctx_len, ctx_key, 32); // DERIVE_KEY_CONTEXT = 32
+    let kw: int[8];
+    for (let i: int = 0; i < 8; i += 1) { kw[i] = _ce_rd32_le(ctx_key + i * 4); }
+    _b3_hash_with_key(kw, 64, ikm, ikm_len, out, out_len); // DERIVE_KEY_MATERIAL = 64
+    mem_zero_secure(ctx_key, 32); mem_zero_secure(kw, 64);
+}
+
+// ============================================================================
+// 3. FIPS 197 AES-128 / AES-256 + CTR + NIST SP 800-38D AES-GCM
+// ============================================================================
+// Ctx layout (512 bytes): +0 nr (10 or 14), +8..487 rk[60] (u32 stored as int64)
+
+const AES_CTX_BYTES: int = 512;
+
+const _AES_SBOX: int[256] = [
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
+];
+const _AES_RSBOX: int[256] = [
+    0x52,0x09,0x6a,0xd5,0x30,0x36,0xa5,0x38,0xbf,0x40,0xa3,0x9e,0x81,0xf3,0xd7,0xfb,
+    0x7c,0xe3,0x39,0x82,0x9b,0x2f,0xff,0x87,0x34,0x8e,0x43,0x44,0xc4,0xde,0xe9,0xcb,
+    0x54,0x7b,0x94,0x32,0xa6,0xc2,0x23,0x3d,0xee,0x4c,0x95,0x0b,0x42,0xfa,0xc3,0x4e,
+    0x08,0x2e,0xa1,0x66,0x28,0xd9,0x24,0xb2,0x76,0x5b,0xa2,0x49,0x6d,0x8b,0xd1,0x25,
+    0x72,0xf8,0xf6,0x64,0x86,0x68,0x98,0x16,0xd4,0xa4,0x5c,0xcc,0x5d,0x65,0xb6,0x92,
+    0x6c,0x70,0x48,0x50,0xfd,0xed,0xb9,0xda,0x5e,0x15,0x46,0x57,0xa7,0x8d,0x9d,0x84,
+    0x90,0xd8,0xab,0x00,0x8c,0xbc,0xd3,0x0a,0xf7,0xe4,0x58,0x05,0xb8,0xb3,0x45,0x06,
+    0xd0,0x2c,0x1e,0x8f,0xca,0x3f,0x0f,0x02,0xc1,0xaf,0xbd,0x03,0x01,0x13,0x8a,0x6b,
+    0x3a,0x91,0x11,0x41,0x4f,0x67,0xdc,0xea,0x97,0xf2,0xcf,0xce,0xf0,0xb4,0xe6,0x73,
+    0x96,0xac,0x74,0x22,0xe7,0xad,0x35,0x85,0xe2,0xf9,0x37,0xe8,0x1c,0x75,0xdf,0x6e,
+    0x47,0xf1,0x1a,0x71,0x1d,0x29,0xc5,0x89,0x6f,0xb7,0x62,0x0e,0xaa,0x18,0xbe,0x1b,
+    0xfc,0x56,0x3e,0x4b,0xc6,0xd2,0x79,0x20,0x9a,0xdb,0xc0,0xfe,0x78,0xcd,0x5a,0xf4,
+    0x1f,0xdd,0xa8,0x33,0x88,0x07,0xc7,0x31,0xb1,0x12,0x10,0x59,0x27,0x80,0xec,0x5f,
+    0x60,0x51,0x7f,0xa9,0x19,0xb5,0x4a,0x0d,0x2d,0xe5,0x7a,0x9f,0x93,0xc9,0x9c,0xef,
+    0xa0,0xe0,0x3b,0x4d,0xae,0x2a,0xf5,0xb0,0xc8,0xeb,0xbb,0x3c,0x83,0x53,0x99,0x61,
+    0x17,0x2b,0x04,0x7e,0xba,0x77,0xd6,0x26,0xe1,0x69,0x14,0x63,0x55,0x21,0x0c,0x7d
+];
+const _AES_RCON: int[11] = [0x00,0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x1b,0x36];
+
+inline fn _aes_xt(a: int) -> int {
+    return (((a & 255) << 1) ^ (((a >>> 7) & 1) * 0x1b)) & 255;
+}
+
+fn _aes_gmul(a_in: int, b_in: int) -> int {
+    let a: int = a_in & 255; let b: int = b_in & 255;
+    let p: int = 0;
+    for (let i: int = 0; i < 8; i += 1) {
+        p ^= ((0 - (b & 1)) & a);
+        let hi: int = (a >>> 7) & 1;
+        a = ((a << 1) ^ (hi * 0x1b)) & 255;
+        b = b >>> 1;
+    }
+    return p;
+}
+
+fn _aes_sub_word(w: int) -> int {
+    return (_AES_SBOX[(w >>> 24) & 255] << 24) | (_AES_SBOX[(w >>> 16) & 255] << 16) |
+           (_AES_SBOX[(w >>> 8) & 255] << 8)   | _AES_SBOX[w & 255];
+}
+
+fn _aes_init_nk(ctx: int, key: int, nk: int) {
+    let nr: int = nk + 6;
+    store64(ctx + 0, nr);
+    for (let i: int = 0; i < nk; i += 1) {
+        store64(ctx + 8 + i * 8, _ce_rd32_be(key + i * 4));
+    }
+    let total_w: int = 4 * (nr + 1);
+    for (let i: int = nk; i < total_w; i += 1) {
+        let tmp: int = load64(ctx + 8 + (i - 1) * 8);
+        if ((i % nk) == 0) {
+            let rot: int = ((tmp << 8) | (tmp >>> 24)) & 0xFFFFFFFF;
+            tmp = _aes_sub_word(rot) ^ (_AES_RCON[i / nk] << 24);
+        } else if (nk > 6 && (i % nk) == 4) {
+            tmp = _aes_sub_word(tmp);
+        }
+        store64(ctx + 8 + i * 8, (load64(ctx + 8 + (i - nk) * 8) ^ tmp) & 0xFFFFFFFF);
+    }
+}
+
+fn aes_init128(ctx: int, key16: int) { if (ctx != 0 && key16 != 0) { _aes_init_nk(ctx, key16, 4); } }
+fn aes_init256(ctx: int, key32: int) { if (ctx != 0 && key32 != 0) { _aes_init_nk(ctx, key32, 8); } }
+
+fn aes_encrypt_block(ctx: int, in16: int, out16: int) {
+    if (ctx == 0 || in16 == 0 || out16 == 0) { return; }
+    let nr: int = load64(ctx + 0);
+    let s: int[16];
+    for (let i: int = 0; i < 16; i += 1) { s[i] = load8(in16 + i) & 255; }
+    for (let c: int = 0; c < 4; c += 1) {
+        let rk: int = load64(ctx + 8 + c * 8);
+        s[c*4+0] ^= (rk >>> 24) & 255; s[c*4+1] ^= (rk >>> 16) & 255;
+        s[c*4+2] ^= (rk >>> 8) & 255;  s[c*4+3] ^= rk & 255;
+    }
+    for (let r: int = 1; r <= nr; r += 1) {
+        for (let i: int = 0; i < 16; i += 1) { s[i] = _AES_SBOX[s[i]]; }
+        let t: int = s[1]; s[1]=s[5]; s[5]=s[9]; s[9]=s[13]; s[13]=t;
+        t = s[2]; s[2]=s[10]; s[10]=t; t = s[6]; s[6]=s[14]; s[14]=t;
+        t = s[15]; s[15]=s[11]; s[11]=s[7]; s[7]=s[3]; s[3]=t;
+        if (r < nr) {
+            for (let c: int = 0; c < 4; c += 1) {
+                let p: int = c * 4;
+                let a0: int = s[p]; let a1: int = s[p+1]; let a2: int = s[p+2]; let a3: int = s[p+3];
+                let xr: int = a0 ^ a1 ^ a2 ^ a3;
+                s[p+0] = a0 ^ xr ^ _aes_xt(a0 ^ a1);
+                s[p+1] = a1 ^ xr ^ _aes_xt(a1 ^ a2);
+                s[p+2] = a2 ^ xr ^ _aes_xt(a2 ^ a3);
+                s[p+3] = a3 ^ xr ^ _aes_xt(a3 ^ a0);
+            }
+        }
+        for (let c: int = 0; c < 4; c += 1) {
+            let rk: int = load64(ctx + 8 + (r * 4 + c) * 8);
+            s[c*4+0] ^= (rk >>> 24) & 255; s[c*4+1] ^= (rk >>> 16) & 255;
+            s[c*4+2] ^= (rk >>> 8) & 255;  s[c*4+3] ^= rk & 255;
+        }
+    }
+    for (let i: int = 0; i < 16; i += 1) { store8(out16 + i, s[i]); }
+}
+
+fn aes_decrypt_block(ctx: int, in16: int, out16: int) {
+    if (ctx == 0 || in16 == 0 || out16 == 0) { return; }
+    let nr: int = load64(ctx + 0);
+    let s: int[16];
+    for (let i: int = 0; i < 16; i += 1) { s[i] = load8(in16 + i) & 255; }
+    for (let c: int = 0; c < 4; c += 1) {
+        let rk: int = load64(ctx + 8 + (nr * 4 + c) * 8);
+        s[c*4+0] ^= (rk >>> 24) & 255; s[c*4+1] ^= (rk >>> 16) & 255;
+        s[c*4+2] ^= (rk >>> 8) & 255;  s[c*4+3] ^= rk & 255;
+    }
+    let r: int = nr - 1;
+    while (r >= 0) {
+        let t: int = s[13]; s[13]=s[9]; s[9]=s[5]; s[5]=s[1]; s[1]=t;
+        t = s[2]; s[2]=s[10]; s[10]=t; t = s[6]; s[6]=s[14]; s[14]=t;
+        t = s[3]; s[3]=s[7]; s[7]=s[11]; s[11]=s[15]; s[15]=t;
+        for (let i: int = 0; i < 16; i += 1) { s[i] = _AES_RSBOX[s[i]]; }
+        for (let c: int = 0; c < 4; c += 1) {
+            let rk: int = load64(ctx + 8 + (r * 4 + c) * 8);
+            s[c*4+0] ^= (rk >>> 24) & 255; s[c*4+1] ^= (rk >>> 16) & 255;
+            s[c*4+2] ^= (rk >>> 8) & 255;  s[c*4+3] ^= rk & 255;
+        }
+        if (r > 0) {
+            for (let c: int = 0; c < 4; c += 1) {
+                let p: int = c * 4;
+                let a0: int = s[p]; let a1: int = s[p+1]; let a2: int = s[p+2]; let a3: int = s[p+3];
+                s[p+0] = _aes_gmul(0x0e, a0) ^ _aes_gmul(0x0b, a1) ^ _aes_gmul(0x0d, a2) ^ _aes_gmul(0x09, a3);
+                s[p+1] = _aes_gmul(0x09, a0) ^ _aes_gmul(0x0e, a1) ^ _aes_gmul(0x0b, a2) ^ _aes_gmul(0x0d, a3);
+                s[p+2] = _aes_gmul(0x0d, a0) ^ _aes_gmul(0x09, a1) ^ _aes_gmul(0x0e, a2) ^ _aes_gmul(0x0b, a3);
+                s[p+3] = _aes_gmul(0x0b, a0) ^ _aes_gmul(0x0d, a1) ^ _aes_gmul(0x09, a2) ^ _aes_gmul(0x0e, a3);
+            }
+        }
+        r -= 1;
+    }
+    for (let i: int = 0; i < 16; i += 1) { store8(out16 + i, s[i]); }
+}
+
+fn aes_ctr_crypt(ctx: int, nonce12: int, init_ctr: int, in_ptr: int, out_ptr: int, len: int) {
+    if (ctx == 0 || nonce12 == 0 || len <= 0) { return; }
+    let cb: u8[16]; let ks: u8[16];
+    let cbp: int = cb; let ksp: int = ks;
+    mem_copy(cbp, nonce12, 12);
+    let ctr: int = init_ctr;
+    let off: int = 0;
+    while (off < len) {
+        _ce_wr32_be(cbp + 12, ctr);
+        aes_encrypt_block(ctx, cbp, ksp);
+        let take: int = len - off;
+        if (take > 16) { take = 16; }
+        for (let i: int = 0; i < take; i += 1) {
+            store8(out_ptr + off + i, (load8(in_ptr + off + i) ^ load8(ksp + i)) & 255);
+        }
+        off += take;
+        ctr += 1;
+    }
+    mem_zero_secure(ksp, 16);
+}
+
+// Constant-time GF(2^128) multiplication (NIST SP 800-38D Algorithm 1): Z = X * Y
+fn _gcm_ghash_mul(x16: int, h16: int) {
+    let vhi: int = _ce_rd64_be(h16 + 0);
+    let vlo: int = _ce_rd64_be(h16 + 8);
+    let zhi: int = 0; let zlo: int = 0;
+    let xhi: int = _ce_rd64_be(x16 + 0);
+    let xlo: int = _ce_rd64_be(x16 + 8);
+    for (let i: int = 0; i < 64; i += 1) {
+        let bit: int = (xhi >>> (63 - i)) & 1;
+        let m: int = 0 - bit;
+        zhi ^= (vhi & m); zlo ^= (vlo & m);
+        let lsb: int = vlo & 1;
+        let rm: int = 0 - lsb;
+        vlo = (vlo >>> 1) | ((vhi & 1) << 63);
+        vhi = (vhi >>> 1) ^ (0xE100000000000000 & rm);
+    }
+    for (let i: int = 0; i < 64; i += 1) {
+        let bit: int = (xlo >>> (63 - i)) & 1;
+        let m: int = 0 - bit;
+        zhi ^= (vhi & m); zlo ^= (vlo & m);
+        let lsb: int = vlo & 1;
+        let rm: int = 0 - lsb;
+        vlo = (vlo >>> 1) | ((vhi & 1) << 63);
+        vhi = (vhi >>> 1) ^ (0xE100000000000000 & rm);
+    }
+    _ce_wr64_be(x16 + 0, zhi);
+    _ce_wr64_be(x16 + 8, zlo);
+}
+
+fn _gcm_ghash(h16: int, aad: int, aad_len: int, ct: int, ct_len: int, out16: int) {
+    mem_fill(out16, 16, 0);
+    let pos: int = 0;
+    while (pos < aad_len) {
+        let take: int = aad_len - pos; if (take > 16) { take = 16; }
+        for (let i: int = 0; i < take; i += 1) {
+            store8(out16 + i, (load8(out16 + i) ^ load8(aad + pos + i)) & 255);
+        }
+        _gcm_ghash_mul(out16, h16);
+        pos += 16;
+    }
+    pos = 0;
+    while (pos < ct_len) {
+        let take: int = ct_len - pos; if (take > 16) { take = 16; }
+        for (let i: int = 0; i < take; i += 1) {
+            store8(out16 + i, (load8(out16 + i) ^ load8(ct + pos + i)) & 255);
+        }
+        _gcm_ghash_mul(out16, h16);
+        pos += 16;
+    }
+    let lens: u8[16]; let lp: int = lens;
+    _ce_wr64_be(lp + 0, aad_len << 3);
+    _ce_wr64_be(lp + 8, ct_len << 3);
+    for (let i: int = 0; i < 16; i += 1) { store8(out16 + i, (load8(out16 + i) ^ load8(lp + i)) & 255); }
+    _gcm_ghash_mul(out16, h16);
+}
+
+fn aes_gcm_encrypt(ctx: int, iv12: int, aad: int, aad_len: int,
+                   pt: int, pt_len: int, out_ct: int, out_tag16: int) -> int {
+    if (ctx == 0 || iv12 == 0 || out_tag16 == 0 || aad_len < 0 || pt_len < 0) { return -1; }
+    let z: u8[16]; let h: u8[16]; let j0: u8[16]; let ej0: u8[16];
+    let zp: int = z; let hp: int = h; let jp: int = j0; let ep: int = ej0;
+    mem_fill(zp, 16, 0);
+    aes_encrypt_block(ctx, zp, hp);
+    mem_copy(jp, iv12, 12);
+    _ce_wr32_be(jp + 12, 1);
+    aes_encrypt_block(ctx, jp, ep);
+    if (pt_len > 0) { aes_ctr_crypt(ctx, iv12, 2, pt, out_ct, pt_len); }
+    _gcm_ghash(hp, aad, aad_len, out_ct, pt_len, out_tag16);
+    for (let i: int = 0; i < 16; i += 1) {
+        store8(out_tag16 + i, (load8(out_tag16 + i) ^ load8(ep + i)) & 255);
+    }
+    mem_zero_secure(hp, 16); mem_zero_secure(ep, 16);
+    return pt_len;
+}
+
+fn aes_gcm_decrypt(ctx: int, iv12: int, aad: int, aad_len: int,
+                   ct: int, ct_len: int, tag16: int, out_pt: int) -> int {
+    if (ctx == 0 || iv12 == 0 || tag16 == 0 || aad_len < 0 || ct_len < 0) { return -1; }
+    let z: u8[16]; let h: u8[16]; let j0: u8[16]; let ej0: u8[16]; let expect: u8[16];
+    let zp: int = z; let hp: int = h; let jp: int = j0; let ep: int = ej0; let xp: int = expect;
+    mem_fill(zp, 16, 0);
+    aes_encrypt_block(ctx, zp, hp);
+    mem_copy(jp, iv12, 12);
+    _ce_wr32_be(jp + 12, 1);
+    aes_encrypt_block(ctx, jp, ep);
+    _gcm_ghash(hp, aad, aad_len, ct, ct_len, xp);
+    for (let i: int = 0; i < 16; i += 1) {
+        store8(xp + i, (load8(xp + i) ^ load8(ep + i)) & 255);
+    }
+    let diff: int = 0;
+    for (let i: int = 0; i < 16; i += 1) { diff |= ((load8(xp + i) ^ load8(tag16 + i)) & 255); }
+    mem_zero_secure(hp, 16); mem_zero_secure(ep, 16); mem_zero_secure(xp, 16);
+    if (diff != 0) {
+        if (ct_len > 0 && out_pt != 0) { mem_zero_secure(out_pt, ct_len); }
+        return -1;
+    }
+    if (ct_len > 0) { aes_ctr_crypt(ctx, iv12, 2, ct, out_pt, ct_len); }
+    return ct_len;
+}
+
+// ============================================================================
+// 4. RFC 8018 PBKDF2-HMAC-SHA256
+// ============================================================================
+
+fn pbkdf2_hmac_sha256(pwd: int, plen: int, salt: int, slen: int,
+                      iters: int, out_dk: int, dklen: int) -> int {
+    if (out_dk == 0 || iters <= 0 || plen < 0 || slen < 0 || dklen < 0) { return -1; }
+    if (dklen == 0) { return 0; }
+    let sb_cap: int = slen + 4;
+    let sbuf_stk: u8[260];
+    if (slen > 256) { return -1; }
+    let sbp: int = sbuf_stk;
+    if (slen > 0 && salt != 0) { mem_copy(sbp, salt, slen); }
+    let u: u8[32]; let t: u8[32];
+    let up: int = u; let tp: int = t;
+    let off: int = 0; let blk_i: int = 1;
+    while (off < dklen) {
+        _ce_wr32_be(sbp + slen, blk_i);
+        hmac_sha256(pwd, plen, sbp, sb_cap, up);
+        mem_copy(tp, up, 32);
+        for (let c: int = 1; c < iters; c += 1) {
+            hmac_sha256(pwd, plen, up, 32, up);
+            for (let j: int = 0; j < 32; j += 1) {
+                store8(tp + j, (load8(tp + j) ^ load8(up + j)) & 255);
+            }
+        }
+        let take: int = dklen - off;
+        if (take > 32) { take = 32; }
+        mem_copy(out_dk + off, tp, take);
+        off += take; blk_i += 1;
+    }
+    mem_zero_secure(up, 32); mem_zero_secure(tp, 32); mem_zero_secure(sbp, sb_cap);
+    return 0;
+}
+
+// ============================================================================
+// 5. Curve25519 / X25519 (RFC 7748) & Ed25519 (RFC 8032)
+//    TweetNaCl-style 16x16-bit limb GF(2^255-19) in 64-bit signed ints
+// ============================================================================
+
+fn _fe_set(o: int, a: int) { for (let i: int = 0; i < 16; i += 1) { store64(o+i*8, load64(a+i*8)); } }
+fn _fe_0(o: int) { for (let i: int = 0; i < 16; i += 1) { store64(o+i*8, 0); } }
+fn _fe_1(o: int) { _fe_0(o); store64(o, 1); }
+
+fn _fe_car25519(o: int) {
+    for (let i: int = 0; i < 16; i += 1) {
+        let v: int = load64(o + i * 8) + 65536;
+        let c: int = _ce_asr64(v, 16);
+        store64(o + ((i < 15) ? ((i + 1) * 8) : 0),
+                load64(o + ((i < 15) ? ((i + 1) * 8) : 0)) + ((i < 15) ? (c - 1) : (38 * (c - 1))));
+        store64(o + i * 8, v - (c << 16));
+    }
+}
+
+fn _fe_sel25519(p: int, q: int, b: int) {
+    let c: int = ~(b - 1);
+    for (let i: int = 0; i < 16; i += 1) {
+        let pv: int = load64(p + i * 8);
+        let qv: int = load64(q + i * 8);
+        let t: int = c & (pv ^ qv);
+        store64(p + i * 8, pv ^ t);
+        store64(q + i * 8, qv ^ t);
+    }
+}
+
+fn _fe_add(o: int, a: int, b: int) {
+    for (let i: int = 0; i < 16; i += 1) { store64(o+i*8, load64(a+i*8) + load64(b+i*8)); }
+}
+fn _fe_sub(o: int, a: int, b: int) {
+    for (let i: int = 0; i < 16; i += 1) { store64(o+i*8, load64(a+i*8) - load64(b+i*8)); }
+}
+
+fn _fe_mul(o: int, a: int, b: int) {
+    let t: int[32];
+    for (let i: int = 0; i < 32; i += 1) { t[i] = 0; }
+    for (let i: int = 0; i < 16; i += 1) {
+        let ai: int = load64(a + i * 8);
+        for (let j: int = 0; j < 16; j += 1) {
+            t[i + j] += ai * load64(b + j * 8);
+        }
+    }
+    for (let i: int = 0; i < 15; i += 1) { t[i] += 38 * t[i + 16]; }
+    for (let i: int = 0; i < 16; i += 1) { store64(o + i * 8, t[i]); }
+    _fe_car25519(o);
+    _fe_car25519(o);
+}
+
+fn _fe_sq(o: int, a: int) { _fe_mul(o, a, a); }
+
+fn _fe_unpack(o: int, n32: int) {
+    for (let i: int = 0; i < 16; i += 1) {
+        store64(o + i * 8, (load8(n32 + 2*i) & 255) + ((load8(n32 + 2*i + 1) & 255) << 8));
+    }
+    store64(o + 15 * 8, load64(o + 15 * 8) & 0x7FFF);
+}
+
+fn _fe_pack(o32: int, n: int) {
+    let t: int[16]; let m: int[16];
+    let tp: int = t; let mp: int = m;
+    _fe_set(tp, n);
+    _fe_car25519(tp); _fe_car25519(tp); _fe_car25519(tp);
+    for (let j: int = 0; j < 2; j += 1) {
+        m[0] = t[0] - 0xFFED;
+        for (let i: int = 1; i < 15; i += 1) {
+            m[i] = t[i] - 0xFFFF - ((m[i - 1] >>> 16) & 1);
+            m[i - 1] &= 0xFFFF;
+        }
+        m[15] = t[15] - 0x7FFF - ((m[14] >>> 16) & 1);
+        let b: int = (m[15] >>> 16) & 1;
+        m[14] &= 0xFFFF;
+        _fe_sel25519(tp, mp, 1 - b);
+    }
+    for (let i: int = 0; i < 16; i += 1) {
+        store8(o32 + 2 * i, t[i] & 255);
+        store8(o32 + 2 * i + 1, (t[i] >>> 8) & 255);
+    }
+}
+
+fn _fe_inv(o: int, i: int) {
+    let c: int[16];
+    let cp: int = c;
+    _fe_set(cp, i);
+    let a: int = 253;
+    while (a >= 0) {
+        _fe_sq(cp, cp);
+        if (a != 2 && a != 4) { _fe_mul(cp, cp, i); }
+        a -= 1;
+    }
+    _fe_set(o, cp);
+}
+
+fn _fe_pow2523(o: int, i: int) {
+    let c: int[16];
+    let cp: int = c;
+    _fe_set(cp, i);
+    let a: int = 250;
+    while (a >= 0) {
+        _fe_sq(cp, cp);
+        if (a != 1) { _fe_mul(cp, cp, i); }
+        a -= 1;
+    }
+    _fe_set(o, cp);
+}
+
+fn x25519_scalarmult(out32: int, scalar32: int, point32: int) -> int {
+    if (out32 == 0 || scalar32 == 0 || point32 == 0) { return -1; }
+    let z: u8[32];
+    let a: int[16]; let b: int[16]; let c: int[16]; let d: int[16];
+    let e: int[16]; let f: int[16]; let x: int[16];
+    for (let i: int = 0; i < 32; i += 1) { store8(z + i, load8(scalar32 + i) & 255); }
+    store8(z + 0,  load8(z + 0)  & 248);
+    store8(z + 31, (load8(z + 31) & 127) | 64);
+
+    _fe_unpack(x, point32);
+    _fe_1(a); _fe_set(b, x); _fe_0(c); _fe_1(d);
+    let a24: int[16]; _fe_0(a24); a24[0] = 0xDB41; a24[1] = 1; // 121665 = 0x1DB41
+
+    let i: int = 254;
+    while (i >= 0) {
+        let r: int = ((load8(z + (i >>> 3)) >>> (i & 7)) & 1);
+        _fe_sel25519(a, b, r);
+        _fe_sel25519(c, d, r);
+        _fe_add(e, a, c);
+        _fe_sub(a, a, c);
+        _fe_add(c, b, d);
+        _fe_sub(b, b, d);
+        _fe_sq(d, e);
+        _fe_sq(f, a);
+        _fe_mul(a, c, a);
+        _fe_mul(c, b, e);
+        _fe_add(e, a, c);
+        _fe_sub(a, a, c);
+        _fe_sq(b, a);
+        _fe_sub(c, d, f);
+        _fe_mul(a, c, a24);
+        _fe_add(a, a, d);
+        _fe_mul(c, c, a);
+        _fe_mul(a, d, f);
+        _fe_mul(d, b, x);
+        _fe_sq(b, e);
+        _fe_sel25519(a, b, r);
+        _fe_sel25519(c, d, r);
+        i -= 1;
+    }
+    _fe_inv(c, c);
+    _fe_mul(a, a, c);
+    _fe_pack(out32, a);
+    mem_zero_secure(z, 32);
+    return 0;
+}
+
+fn x25519_basepoint(out32: int, scalar32: int) -> int {
+    let bp: u8[32];
+    mem_fill(bp, 32, 0);
+    store8(bp + 0, 9);
+    return x25519_scalarmult(out32, scalar32, bp);
+}
+
+const _ED_D_BYTES: int[32] = [
+    0xa3,0x78,0x59,0x13,0xca,0x4d,0xeb,0x75,0xab,0xd8,0x41,0x41,0x4d,0x0a,0x70,0x00,
+    0x98,0xe8,0x79,0x77,0x79,0x40,0xc7,0x8c,0x73,0xfe,0x6f,0x2b,0xee,0x6c,0x03,0x52
+];
+const _ED_D2_BYTES: int[32] = [
+    0x59,0xf1,0xb2,0x26,0x94,0x9b,0xd6,0xeb,0x56,0xb1,0x83,0x82,0x9a,0x14,0xe0,0x00,
+    0x30,0xd1,0xf3,0xee,0xf2,0x80,0x8e,0x19,0xe7,0xfc,0xdf,0x56,0xdc,0xd9,0x06,0x24
+];
+const _ED_I_BYTES: int[32] = [
+    0xb0,0xa0,0x0e,0x4a,0x27,0x1b,0xee,0xc4,0x78,0xe4,0x2f,0xad,0x06,0x18,0x43,0x2f,
+    0xa7,0xd7,0xfb,0x3d,0x99,0x00,0x4d,0x2b,0x0b,0xdf,0xc1,0x4f,0x80,0x24,0x83,0x2b
+];
+const _ED_BX_BYTES: int[32] = [
+    0x1a,0xd5,0x25,0x8f,0x60,0x2d,0x56,0xc9,0xb2,0xa7,0x25,0x95,0x60,0xc7,0x2c,0x69,
+    0x5c,0xdc,0xd6,0xfd,0x31,0xe2,0xa4,0xc0,0xfe,0x53,0x6e,0xcd,0xd3,0x36,0x69,0x21
+];
+const _ED_BY_BYTES: int[32] = [
+    0x58,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,
+    0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66
+];
+
+// Ed25519 Helpers (Ref/TweetNaCl extended coordinates P[0..3] = X, Y, Z, T, each 16 words)
+fn _ed_set_d(d: int) {
+    let tb: u8[32];
+    for (let i: int = 0; i < 32; i += 1) { store8(tb + i, _ED_D_BYTES[i]); }
+    _fe_unpack(d, tb);
+}
+
+fn _ed_set_d2(d2: int) {
+    let tb: u8[32];
+    for (let i: int = 0; i < 32; i += 1) { store8(tb + i, _ED_D2_BYTES[i]); }
+    _fe_unpack(d2, tb);
+}
+
+fn _ed_set_I(ii: int) {
+    let tb: u8[32];
+    for (let i: int = 0; i < 32; i += 1) { store8(tb + i, _ED_I_BYTES[i]); }
+    _fe_unpack(ii, tb);
+}
+
+fn _ed_set_base(b: int) {
+    let tx: u8[32]; let ty: u8[32];
+    for (let i: int = 0; i < 32; i += 1) { store8(tx+i, _ED_BX_BYTES[i]); store8(ty+i, _ED_BY_BYTES[i]); }
+    _fe_unpack(b + 0*128, tx);
+    _fe_unpack(b + 1*128, ty);
+    _fe_1(b + 2*128);
+    _fe_mul(b + 3*128, b + 0*128, b + 1*128);
+}
+
+fn _ed_add(p: int, q: int) {
+    let a: int[16]; let b: int[16]; let c: int[16]; let d: int[16];
+    let t: int[16]; let e: int[16]; let f: int[16]; let g: int[16]; let h: int[16];
+    let d2: int[16]; _ed_set_d2(d2);
+
+    _fe_sub(a, p + 1*128, p + 0*128);
+    _fe_sub(t, q + 1*128, q + 0*128);
+    _fe_mul(a, a, t);
+    _fe_add(b, p + 0*128, p + 1*128);
+    _fe_add(t, q + 0*128, q + 1*128);
+    _fe_mul(b, b, t);
+    _fe_mul(c, p + 3*128, q + 3*128);
+    _fe_mul(c, c, d2);
+    _fe_mul(d, p + 2*128, q + 2*128);
+    _fe_add(d, d, d);
+    _fe_sub(e, b, a);
+    _fe_sub(f, d, c);
+    _fe_add(g, d, c);
+    _fe_add(h, b, a);
+    _fe_mul(p + 0*128, e, f);
+    _fe_mul(p + 1*128, h, g);
+    _fe_mul(p + 2*128, g, f);
+    _fe_mul(p + 3*128, e, h);
+}
+
+fn _ed_cswap(p: int, q: int, b: int) {
+    for (let i: int = 0; i < 4; i += 1) { _fe_sel25519(p + i*128, q + i*128, b); }
+}
+
+fn _ed_scalarmult(p: int, q: int, s32: int) {
+    _fe_0(p + 0*128); _fe_1(p + 1*128); _fe_1(p + 2*128); _fe_0(p + 3*128);
+    let qq: int[64];
+    for (let i: int = 0; i < 64; i += 1) { qq[i] = load64(q + i * 8); }
+    let i: int = 255;
+    while (i >= 0) {
+        let b: int = ((load8(s32 + (i >>> 3)) >>> (i & 7)) & 1);
+        _ed_cswap(p, qq, b);
+        _ed_add(qq, p);
+        _ed_add(p, p);
+        _ed_cswap(p, qq, b);
+        i -= 1;
+    }
+}
+
+fn _ed_pack_pt(r32: int, p: int) {
+    let tx: int[16]; let ty: int[16]; let zi: int[16];
+    _fe_inv(zi, p + 2*128);
+    _fe_mul(tx, p + 0*128, zi);
+    _fe_mul(ty, p + 1*128, zi);
+    _fe_pack(r32, ty);
+    let xb: u8[32]; _fe_pack(xb, tx);
+    store8(r32 + 31, (load8(r32 + 31) ^ ((load8(xb) & 1) << 7)) & 255);
+}
+
+fn _ed_neq25519(a: int, b: int) -> int {
+    let c: u8[32]; let d: u8[32];
+    _fe_pack(c, a); _fe_pack(d, b);
+    let acc: int = 0;
+    for (let i: int = 0; i < 32; i += 1) { acc |= ((load8(c + i) ^ load8(d + i)) & 255); }
+    return (acc != 0) ? 1 : 0;
+}
+
+fn _ed_unpack_neg(r: int, p32: int) -> int {
+    let t: int[16]; let chk: int[16]; let num: int[16]; let den: int[16];
+    let den2: int[16]; let den4: int[16]; let den6: int[16];
+    let dd: int[16]; _ed_set_d(dd);
+    let ii: int[16]; _ed_set_I(ii);
+
+    _fe_1(r + 2*128);
+    _fe_unpack(r + 1*128, p32);
+    _fe_sq(num, r + 1*128);
+    _fe_mul(den, num, dd);
+    _fe_sub(num, num, r + 2*128);
+    _fe_add(den, r + 2*128, den);
+
+    _fe_sq(den2, den);
+    _fe_sq(den4, den2);
+    _fe_mul(den6, den4, den2);
+    _fe_mul(t, den6, num);
+    _fe_mul(t, t, den);
+    _fe_pow2523(t, t);
+    _fe_mul(t, t, num);
+    _fe_mul(t, t, den);
+    _fe_mul(t, t, den);
+    _fe_mul(r + 0*128, t, den);
+
+    _fe_sq(chk, r + 0*128);
+    _fe_mul(chk, chk, den);
+    if (_ed_neq25519(chk, num) != 0) { _fe_mul(r + 0*128, r + 0*128, ii); }
+    _fe_sq(chk, r + 0*128);
+    _fe_mul(chk, chk, den);
+    if (_ed_neq25519(chk, num) != 0) { return -1; }
+
+    let xb: u8[32]; _fe_pack(xb, r + 0*128);
+    let sign_bit: int = (load8(p32 + 31) >>> 7) & 1;
+    if ((load8(xb) & 1) == sign_bit) {
+        let z0: int[16]; _fe_0(z0);
+        _fe_sub(r + 0*128, z0, r + 0*128);
+    }
+    _fe_mul(r + 3*128, r + 0*128, r + 1*128);
+    return 0;
+}
+
+const _ED_L: int[32] = [
+    0xed,0xd3,0xf5,0x5c,0x1a,0x63,0x12,0x58,0xd6,0x9c,0xf7,0xa2,0xde,0xf9,0xde,0x14,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x10
+];
+
+fn _ed_modL(r32: int, x64: int) {
+    let i: int = 63;
+    while (i >= 32) {
+        let carry: int = 0;
+        let k: int = i - 12;
+        for (let j: int = i - 32; j < k; j += 1) {
+            let v: int = load64(x64 + j * 8) + carry - 16 * load64(x64 + i * 8) * _ED_L[j - (i - 32)];
+            carry = _ce_asr64(v + 128, 8);
+            store64(x64 + j * 8, v - (carry << 8));
+        }
+        store64(x64 + k * 8, load64(x64 + k * 8) + carry);
+        store64(x64 + i * 8, 0);
+        i -= 1;
+    }
+    let carry: int = 0;
+    let q31: int = _ce_asr64(load64(x64 + 31 * 8), 4);
+    for (let j: int = 0; j < 32; j += 1) {
+        let v: int = load64(x64 + j * 8) + carry - (q31 * _ED_L[j]);
+        carry = _ce_asr64(v, 8);
+        store64(x64 + j * 8, v & 255);
+    }
+    for (let j: int = 0; j < 32; j += 1) {
+        store64(x64 + j * 8, load64(x64 + j * 8) - carry * _ED_L[j]);
+    }
+    for (let j: int = 0; j < 32; j += 1) {
+        store64(x64 + (j + 1) * 8, load64(x64 + (j + 1) * 8) + _ce_asr64(load64(x64 + j * 8), 8));
+        store8(r32 + j, load64(x64 + j * 8) & 255);
+    }
+}
+
+fn _ed_reduce(r64: int) {
+    let x: int[64];
+    for (let i: int = 0; i < 64; i += 1) { x[i] = load8(r64 + i) & 255; store8(r64 + i, 0); }
+    _ed_modL(r64, x);
+}
+
+fn ed25519_pubkey(seed32: int, out_pk32: int) -> int {
+    if (seed32 == 0 || out_pk32 == 0) { return -1; }
+    let az: u8[64];
+    sha512_one_shot(seed32, 32, az);
+    store8(az + 0,  load8(az + 0)  & 248);
+    store8(az + 31, (load8(az + 31) & 63) | 64);
+    let bp: int[64]; let p: int[64];
+    _ed_set_base(bp);
+    _ed_scalarmult(p, bp, az);
+    _ed_pack_pt(out_pk32, p);
+    mem_zero_secure(az, 64);
+    return 0;
+}
+
+fn ed25519_sign(seed32: int, pk32: int, msg: int, mlen: int, out_sig64: int) -> int {
+    if (seed32 == 0 || pk32 == 0 || out_sig64 == 0 || mlen < 0) { return -1; }
+    let az: u8[64]; let r: u8[64]; let hram: u8[64];
+    sha512_one_shot(seed32, 32, az);
+    store8(az + 0,  load8(az + 0)  & 248);
+    store8(az + 31, (load8(az + 31) & 63) | 64);
+
+    let ctx: u8[216];
+    sha512_init(ctx);
+    sha512_update(ctx, az + 32, 32);
+    if (mlen > 0 && msg != 0) { sha512_update(ctx, msg, mlen); }
+    sha512_final(ctx, r);
+    _ed_reduce(r);
+
+    let bp: int[64]; let pt: int[64];
+    _ed_set_base(bp);
+    _ed_scalarmult(pt, bp, r);
+    _ed_pack_pt(out_sig64, pt);
+
+    sha512_init(ctx);
+    sha512_update(ctx, out_sig64, 32);
+    sha512_update(ctx, pk32, 32);
+    if (mlen > 0 && msg != 0) { sha512_update(ctx, msg, mlen); }
+    sha512_final(ctx, hram);
+    _ed_reduce(hram);
+
+    let x: int[64];
+    for (let i: int = 0; i < 64; i += 1) { x[i] = 0; }
+    for (let i: int = 0; i < 32; i += 1) { x[i] = load8(r + i) & 255; }
+    for (let i: int = 0; i < 32; i += 1) {
+        let hi: int = load8(hram + i) & 255;
+        for (let j: int = 0; j < 32; j += 1) {
+            x[i + j] += hi * (load8(az + j) & 255);
+        }
+    }
+    _ed_modL(out_sig64 + 32, x);
+    mem_zero_secure(az, 64); mem_zero_secure(r, 64); mem_zero_secure(hram, 64); mem_zero_secure(ctx, 216);
+    return 0;
+}
+
+fn ed25519_verify(pk32: int, msg: int, mlen: int, sig64: int) -> int {
+    if (pk32 == 0 || sig64 == 0 || mlen < 0) { return 0; }
+    // Strict RFC 8032 canonical scalar check: s[0..31] < L
+    if ((load8(sig64 + 63) & 224) != 0) { return 0; }
+    let lt: int = 0; let gt: int = 0;
+    let i: int = 31;
+    while (i >= 0) {
+        let sb: int = load8(sig64 + 32 + i) & 255;
+        let lb: int = _ED_L[i];
+        if (gt == 0 && lt == 0) {
+            if (sb < lb) { lt = 1; }
+            else if (sb > lb) { gt = 1; }
+        }
+        i -= 1;
+    }
+    if (lt == 0) { return 0; } // S >= L rejected (prevents malleability!)
+
+    let q: int[64];
+    if (_ed_unpack_neg(q, pk32) != 0) { return 0; }
+
+    let h: u8[64]; let ctx: u8[216];
+    sha512_init(ctx);
+    sha512_update(ctx, sig64, 32);
+    sha512_update(ctx, pk32, 32);
+    if (mlen > 0 && msg != 0) { sha512_update(ctx, msg, mlen); }
+    sha512_final(ctx, h);
+    _ed_reduce(h);
+
+    let p: int[64]; let bp: int[64]; let t: u8[32];
+    _ed_set_base(bp);
+    _ed_scalarmult(p, q, h);
+    _ed_scalarmult(q, bp, sig64 + 32);
+    _ed_add(p, q);
+    _ed_pack_pt(t, p);
+
+    let diff: int = 0;
+    for (let k: int = 0; k < 32; k += 1) { diff |= ((load8(sig64 + k) ^ load8(t + k)) & 255); }
+    return (diff == 0) ? 1 : 0;
+}

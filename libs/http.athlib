@@ -77,16 +77,26 @@ fn http_url_decode(h: int, s: int) -> int {
 fn http_status_text(code: int) -> int {
     if (code == 200) { return str_addr("OK"); }
     if (code == 201) { return str_addr("Created"); }
+    if (code == 202) { return str_addr("Accepted"); }
     if (code == 204) { return str_addr("No Content"); }
+    if (code == 206) { return str_addr("Partial Content"); }
     if (code == 301) { return str_addr("Moved Permanently"); }
     if (code == 302) { return str_addr("Found"); }
     if (code == 304) { return str_addr("Not Modified"); }
+    if (code == 307) { return str_addr("Temporary Redirect"); }
+    if (code == 308) { return str_addr("Permanent Redirect"); }
     if (code == 400) { return str_addr("Bad Request"); }
     if (code == 401) { return str_addr("Unauthorized"); }
     if (code == 403) { return str_addr("Forbidden"); }
     if (code == 404) { return str_addr("Not Found"); }
     if (code == 405) { return str_addr("Method Not Allowed"); }
+    if (code == 409) { return str_addr("Conflict"); }
+    if (code == 413) { return str_addr("Payload Too Large"); }
+    if (code == 415) { return str_addr("Unsupported Media Type"); }
+    if (code == 429) { return str_addr("Too Many Requests"); }
     if (code == 500) { return str_addr("Internal Server Error"); }
+    if (code == 502) { return str_addr("Bad Gateway"); }
+    if (code == 503) { return str_addr("Service Unavailable"); }
     return str_addr("Unknown");
 }
 
@@ -105,11 +115,21 @@ fn http_mime_for_path(path: int) -> int {
     if (http_ends_with(path, ".wath")) { return str_addr("application/vnd.atherium.wath"); }
     if (http_ends_with(path, ".wasm")) { return str_addr("application/wasm"); }
     if (http_ends_with(path, ".html")) { return str_addr("text/html; charset=utf-8"); }
+    if (http_ends_with(path, ".htm"))  { return str_addr("text/html; charset=utf-8"); }
     if (http_ends_with(path, ".js"))   { return str_addr("application/javascript; charset=utf-8"); }
+    if (http_ends_with(path, ".mjs"))  { return str_addr("application/javascript; charset=utf-8"); }
     if (http_ends_with(path, ".css"))  { return str_addr("text/css; charset=utf-8"); }
     if (http_ends_with(path, ".json")) { return str_addr("application/json; charset=utf-8"); }
     if (http_ends_with(path, ".png"))  { return str_addr("image/png"); }
+    if (http_ends_with(path, ".jpg"))  { return str_addr("image/jpeg"); }
+    if (http_ends_with(path, ".jpeg")) { return str_addr("image/jpeg"); }
+    if (http_ends_with(path, ".webp")) { return str_addr("image/webp"); }
     if (http_ends_with(path, ".svg"))  { return str_addr("image/svg+xml"); }
+    if (http_ends_with(path, ".ico"))  { return str_addr("image/x-icon"); }
+    if (http_ends_with(path, ".wav"))  { return str_addr("audio/wav"); }
+    if (http_ends_with(path, ".mp3"))  { return str_addr("audio/mpeg"); }
+    if (http_ends_with(path, ".pdf"))  { return str_addr("application/pdf"); }
+    if (http_ends_with(path, ".zip"))  { return str_addr("application/zip"); }
     if (http_ends_with(path, ".txt"))  { return str_addr("text/plain; charset=utf-8"); }
     return str_addr("application/octet-stream");
 }
@@ -231,4 +251,193 @@ fn http_header_get(h: int, raw: int, raw_len: int, key: int) -> int {
         pos = eol + 1;
     }
     return 0;
+}
+
+// -------------------- Request Parser, Chunked Codec, Cookies, Router & Builders --------------------
+
+struct HttpRequest {
+    method_off: int, method_len: int,
+    path_off: int,   path_len: int,
+    query_off: int,  query_len: int,
+    body_off: int,   body_len: int,
+    version_minor: int,
+    is_chunked: int
+}
+
+fn http_parse_request(raw: int, raw_len: int, out_req: *HttpRequest) -> int {
+    if (raw <= 0 || raw_len <= 0 || out_req == 0) { return -1; }
+    let eol: int = 0;
+    while (eol < raw_len && load8(raw + eol) != 10) { eol += 1; }
+    let line_end: int = (eol > 0 && load8(raw + eol - 1) == 13) ? (eol - 1) : eol;
+    let sp1: int = 0;
+    while (sp1 < line_end && load8(raw + sp1) != 32) { sp1 += 1; }
+    if (sp1 == 0 || sp1 >= line_end) { return -1; }
+    let target_start: int = sp1 + 1;
+    let sp2: int = target_start;
+    while (sp2 < line_end && load8(raw + sp2) != 32) { sp2 += 1; }
+    if (sp2 <= target_start || sp2 >= line_end) { return -1; }
+    let qm: int = target_start;
+    while (qm < sp2 && load8(raw + qm) != 63) { qm += 1; } // '?'
+    let ver_s: int = sp2 + 1;
+    let vmin: int = 1;
+    if (ver_s + 8 <= line_end && (load8(raw + ver_s + 7) & 255) == 48) { vmin = 0; }
+    let boff: int = http_body_offset(raw, raw_len);
+    if (boff < 0) { boff = raw_len; }
+    out_req.method_off = 0;
+    out_req.method_len = sp1;
+    out_req.path_off   = target_start;
+    out_req.path_len   = qm - target_start;
+    out_req.query_off  = (qm < sp2) ? (qm + 1) : sp2;
+    out_req.query_len  = (qm < sp2) ? (sp2 - qm - 1) : 0;
+    out_req.body_off   = boff;
+    out_req.body_len   = raw_len - boff;
+    out_req.version_minor = vmin;
+    out_req.is_chunked = 0;
+    return 0;
+}
+
+fn http_chunked_encode(h: int, body: int, body_len: int) -> int {
+    if (h == 0 || body_len < 0) { return 0; }
+    let sb: int = sb_new(h, body_len + 32);
+    if (sb == 0) { return 0; }
+    if (body_len > 0 && body != 0) {
+        let hex: u8[24];
+        let x: int = body_len;
+        let hn: int = 0;
+        while (x > 0 && hn < 24) { hex[hn] = http_hex_char(x & 15); x = x >>> 4; hn += 1; }
+        for (let i: int = hn - 1; i >= 0; i -= 1) { sb_push_char(h, sb, hex[i]); }
+        sb_append(h, sb, str_addr("\r\n"));
+        sb_append_raw(h, sb, body, body_len);
+        sb_append(h, sb, str_addr("\r\n"));
+    }
+    sb_append(h, sb, str_addr("0\r\n\r\n"));
+    return sb;
+}
+
+fn http_chunked_decode(h: int, raw: int, raw_len: int) -> int {
+    if (h == 0 || raw <= 0 || raw_len < 0) { return 0; }
+    let sb: int = sb_new(h, raw_len + 8);
+    if (sb == 0) { return 0; }
+    let pos: int = 0;
+    while (pos < raw_len) {
+        let csz: int = 0;
+        let got: int = 0;
+        while (pos < raw_len) {
+            let d: int = http_hex_val(load8(raw + pos) & 255);
+            if (d < 0) { break; }
+            csz = (csz << 4) | d;
+            got = 1; pos += 1;
+        }
+        if (got == 0) { sb_free(h, sb); return 0; }
+        while (pos < raw_len && load8(raw + pos) != 10) { pos += 1; }
+        if (pos >= raw_len) { sb_free(h, sb); return 0; }
+        pos += 1; // '\n'
+        if (csz == 0) { break; }
+        if (csz > raw_len - pos) { sb_free(h, sb); return 0; }
+        sb_append_raw(h, sb, raw + pos, csz);
+        pos += csz;
+        if (pos < raw_len && load8(raw + pos) == 13) { pos += 1; }
+        if (pos < raw_len && load8(raw + pos) == 10) { pos += 1; }
+    }
+    return sb;
+}
+
+fn http_cookie_get(h: int, raw: int, raw_len: int, cookie_name: int) -> int {
+    if (h == 0 || cookie_name == 0) { return 0; }
+    let hdr: int = http_header_get(h, raw, raw_len, str_addr("Cookie"));
+    if (hdr == 0) { return 0; }
+    let cs: int = sb_str(hdr);
+    let clen: int = sb_len(hdr);
+    let nlen: int = str_len(cookie_name);
+    let pos: int = 0;
+    let out: int = 0;
+    while (pos < clen) {
+        while (pos < clen && (load8(cs + pos) == 32 || load8(cs + pos) == 59)) { pos += 1; }
+        let semi: int = pos;
+        while (semi < clen && load8(cs + semi) != 59) { semi += 1; }
+        let eq: int = pos;
+        while (eq < semi && load8(cs + eq) != 61) { eq += 1; }
+        if (eq - pos == nlen && mem_cmp(cs + pos, cookie_name, nlen) == 0 && eq < semi) {
+            out = sb_new(h, semi - eq + 4);
+            if (out != 0 && semi - eq - 1 > 0) { sb_append_raw(h, out, cs + eq + 1, semi - eq - 1); }
+            break;
+        }
+        pos = semi + 1;
+    }
+    sb_free(h, hdr);
+    return out;
+}
+
+// Match URL route pattern like "/users/:id/posts/:pid" against concrete `path`.
+// Writes param slice pointers/lengths to out_val_ptrs/out_val_lens (returns 1 on match, 0 on mismatch).
+fn http_route_match(pattern: int, path: int, out_val_ptrs: int, out_val_lens: int,
+                    max_params: int, out_nparams: int) -> int {
+    if (pattern <= 0 || path <= 0) { return 0; }
+    let plen: int = str_len(pattern);
+    let slen: int = str_len(path);
+    let pi: int = 0; let si: int = 0; let np: int = 0;
+    while (pi < plen && si < slen) {
+        if (load8(pattern + pi) == 47 && load8(path + si) == 47) { pi += 1; si += 1; continue; }
+        if (load8(pattern + pi) == 58) { // ':param'
+            while (pi < plen && load8(pattern + pi) != 47) { pi += 1; }
+            let vs: int = si;
+            while (si < slen && load8(path + si) != 47) { si += 1; }
+            if (si == vs) { return 0; }
+            if (np < max_params) {
+                if (out_val_ptrs != 0) { store64(out_val_ptrs + np * 8, path + vs); }
+                if (out_val_lens != 0) { store64(out_val_lens + np * 8, si - vs); }
+            }
+            np += 1;
+        } else {
+            let pe: int = pi; while (pe < plen && load8(pattern + pe) != 47) { pe += 1; }
+            let se: int = si; while (se < slen && load8(path + se) != 47) { se += 1; }
+            if (pe - pi != se - si) { return 0; }
+            if (pe > pi && mem_cmp(pattern + pi, path + si, pe - pi) != 0) { return 0; }
+            pi = pe; si = se;
+        }
+    }
+    if (pi != plen || si != slen) { return 0; }
+    if (out_nparams != 0) { store64(out_nparams, np); }
+    return 1;
+}
+
+fn http_req_builder_new(h: int, method: int, path: int, host: int) -> int {
+    if (_http_has_crlf(method) != 0 || _http_has_crlf(path) != 0 || _http_has_crlf(host) != 0) { return 0; }
+    let sb: int = sb_new(h, 256);
+    if (sb == 0) { return 0; }
+    sb_append(h, sb, method); sb_append(h, sb, str_addr(" "));
+    sb_append(h, sb, path);   sb_append(h, sb, str_addr(" HTTP/1.1\r\nHost: "));
+    sb_append(h, sb, host);   sb_append(h, sb, str_addr("\r\n"));
+    return sb;
+}
+
+fn http_resp_builder_new(h: int, status: int) -> int {
+    let sb: int = sb_new(h, 256);
+    if (sb == 0) { return 0; }
+    sb_append(h, sb, str_addr("HTTP/1.1 "));
+    sb_append_int(h, sb, status);
+    sb_append(h, sb, str_addr(" "));
+    sb_append(h, sb, http_status_text(status));
+    sb_append(h, sb, str_addr("\r\n"));
+    return sb;
+}
+
+fn http_builder_header(h: int, sb: int, key: int, val: int) -> int {
+    if (sb == 0 || _http_has_crlf(key) != 0 || _http_has_crlf(val) != 0) { return -1; }
+    sb_append(h, sb, key); sb_append(h, sb, str_addr(": "));
+    sb_append(h, sb, val); sb_append(h, sb, str_addr("\r\n"));
+    return 0;
+}
+
+fn http_builder_finish(h: int, sb: int, body_ptr: int, body_len: int) -> int {
+    if (sb == 0 || body_len < 0) { return 0; }
+    if (body_len > 0 && body_ptr != 0) {
+        sb_append(h, sb, str_addr("Content-Length: "));
+        sb_append_int(h, sb, body_len);
+        sb_append(h, sb, str_addr("\r\n\r\n"));
+        sb_append_raw(h, sb, body_ptr, body_len);
+    } else {
+        sb_append(h, sb, str_addr("Content-Length: 0\r\n\r\n"));
+    }
+    return sb;
 }

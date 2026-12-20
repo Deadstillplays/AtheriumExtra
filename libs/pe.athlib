@@ -247,3 +247,318 @@ fn pe64_build_console_exe(out: int, out_cap: int, code: int, code_len: int) -> i
     mem_copy(out + 0x400, code, code_len);
     return total;
 }
+
+// Read DataDirectory `dir_idx` (0..15) into `out_pair[2]` (+0 rva, +8 size).
+fn pe_data_dir(buf: int, len: int, dir_idx: int, out_pair: int) -> int {
+    if (pe_valid(buf, len) == 0 || dir_idx < 0 || out_pair <= 0) { return -1; }
+    let nt: int = pe_lfanew(buf, len);
+    let is64: int = (_pe_u16(buf + nt + 24) == PE_OPT_MAGIC_64) ? 1 : 0;
+    let dd_off: int = is64 != 0 ? (nt + 24 + 112) : (nt + 24 + 96);
+    let ndirs_off: int = dd_off - 4;
+    let ndirs: int = _pe_u32(buf + ndirs_off);
+    if (dir_idx >= ndirs || dd_off + (dir_idx + 1) * 8 > len) { return -1; }
+    store64(out_pair + 0, _pe_u32(buf + dd_off + dir_idx * 8 + 0));
+    store64(out_pair + 8, _pe_u32(buf + dd_off + dir_idx * 8 + 4));
+    return 0;
+}
+
+fn pe_find_section(buf: int, len: int, name_str: int, out_info: int) -> int {
+    if (pe_valid(buf, len) == 0 || name_str <= 0) { return -1; }
+    let want: u8[8];
+    mem_fill(want, 8, 0);
+    let n: int = str_len(name_str);
+    if (n > 8) { n = 8; }
+    if (n > 0) { mem_copy(want, name_str, n); }
+    let want_u64: int = _pe_u64(want);
+    let nsec: int = pe_nsects(buf, len);
+    let info: int[6];
+    for (let i: int = 0; i < nsec; i += 1) {
+        if (pe_sec_info(buf, len, i, info) != 0) { break; }
+        if (info[5] == want_u64) {
+            if (out_info != 0) { mem_copy64(out_info, info, 6); }
+            return i;
+        }
+    }
+    return -1;
+}
+
+fn pe_off_to_rva(buf: int, len: int, file_off: int) -> int {
+    if (pe_valid(buf, len) == 0 || file_off < 0) { return -1; }
+    let nsec: int = pe_nsects(buf, len);
+    let info: int[6];
+    for (let i: int = 0; i < nsec; i += 1) {
+        if (pe_sec_info(buf, len, i, info) != 0) { break; }
+        let raw_off: int = info[3];
+        let raw_sz: int  = info[2];
+        if (file_off >= raw_off && raw_sz > 0 && file_off - raw_off < raw_sz) {
+            return info[1] + (file_off - raw_off);
+        }
+    }
+    return -1;
+}
+
+fn pe_import_dll_count(buf: int, len: int) -> int {
+    let dd: int[2];
+    if (pe_data_dir(buf, len, 1, dd) != 0 || dd[0] == 0) { return 0; }
+    let off: int = pe_rva_to_off(buf, len, dd[0]);
+    if (off < 0) { return -1; }
+    let cnt: int = 0;
+    while (off + cnt * 20 + 20 <= len) {
+        let p: int = buf + off + cnt * 20;
+        let name_rva: int = _pe_u32(p + 12);
+        let ft_rva: int   = _pe_u32(p + 16);
+        if (name_rva == 0 && ft_rva == 0) { break; }
+        cnt += 1;
+        if (cnt > 4096) { break; }
+    }
+    return cnt;
+}
+
+// Read import descriptor `idx` into `out_info[3]` ([+0] orig_first_thunk, [+8] first_thunk, [+16] name_rva)
+// and optional `out_name[0..name_cap)`.
+fn pe_import_dll_info(buf: int, len: int, idx: int, out_info: int, out_name: int, name_cap: int) -> int {
+    let dd: int[2];
+    if (idx < 0 || pe_data_dir(buf, len, 1, dd) != 0 || dd[0] == 0) { return -1; }
+    let off: int = pe_rva_to_off(buf, len, dd[0]);
+    if (off < 0 || off + idx * 20 + 20 > len) { return -1; }
+    let p: int = buf + off + idx * 20;
+    let ilt: int = _pe_u32(p + 0);
+    let name_rva: int = _pe_u32(p + 12);
+    let iat: int = _pe_u32(p + 16);
+    if (name_rva == 0 && iat == 0) { return -1; }
+    if (out_info != 0) {
+        store64(out_info + 0, ilt);
+        store64(out_info + 8, iat);
+        store64(out_info + 16, name_rva);
+    }
+    if (out_name != 0 && name_cap > 0) {
+        let noff: int = pe_rva_to_off(buf, len, name_rva);
+        if (noff < 0) { store8(out_name, 0); return 0; }
+        let k: int = 0;
+        while (k < name_cap - 1 && noff + k < len) {
+            let ch: int = load8(buf + noff + k);
+            if (ch == 0) { break; }
+            store8(out_name + k, ch);
+            k += 1;
+        }
+        store8(out_name + k, 0);
+    }
+    return 0;
+}
+
+fn pe_export_count(buf: int, len: int) -> int {
+    let dd: int[2];
+    if (pe_data_dir(buf, len, 0, dd) != 0 || dd[0] == 0) { return 0; }
+    let off: int = pe_rva_to_off(buf, len, dd[0]);
+    if (off < 0 || off + 40 > len) { return -1; }
+    return _pe_u32(buf + off + 24);
+}
+
+// Lookup exported symbol index by name, or -1 if missing. Writes function RVA to `out_rva_ptr` if non-null.
+fn pe_export_find(buf: int, len: int, fn_name: int, out_rva_ptr: int) -> int {
+    if (fn_name <= 0) { return -1; }
+    let dd: int[2];
+    if (pe_data_dir(buf, len, 0, dd) != 0 || dd[0] == 0) { return -1; }
+    let ed_off: int = pe_rva_to_off(buf, len, dd[0]);
+    if (ed_off < 0 || ed_off + 40 > len) { return -1; }
+    let ed: int = buf + ed_off;
+    let nnames: int = _pe_u32(ed + 24);
+    let funcs_off: int = pe_rva_to_off(buf, len, _pe_u32(ed + 28));
+    let names_off: int = pe_rva_to_off(buf, len, _pe_u32(ed + 32));
+    let ords_off: int  = pe_rva_to_off(buf, len, _pe_u32(ed + 36));
+    if (funcs_off < 0 || names_off < 0 || ords_off < 0) { return -1; }
+    let want_len: int = str_len(fn_name);
+    for (let i: int = 0; i < nnames; i += 1) {
+        if (names_off + i * 4 + 4 > len || ords_off + i * 2 + 2 > len) { break; }
+        let noff: int = pe_rva_to_off(buf, len, _pe_u32(buf + names_off + i * 4));
+        if (noff >= 0 && noff + want_len < len) {
+            if (mem_cmp(buf + noff, fn_name, want_len) == 0 && load8(buf + noff + want_len) == 0) {
+                let ord: int = _pe_u16(buf + ords_off + i * 2);
+                if (out_rva_ptr != 0 && funcs_off + ord * 4 + 4 <= len) {
+                    store64(out_rva_ptr, _pe_u32(buf + funcs_off + ord * 4));
+                }
+                return i;
+            }
+        }
+    }
+    return -1;
+}
+
+fn pe_export_by_idx(buf: int, len: int, idx: int, out_rva_ptr: int, out_name: int, name_cap: int) -> int {
+    let dd: int[2];
+    if (idx < 0 || pe_data_dir(buf, len, 0, dd) != 0 || dd[0] == 0) { return -1; }
+    let ed_off: int = pe_rva_to_off(buf, len, dd[0]);
+    if (ed_off < 0 || ed_off + 40 > len) { return -1; }
+    let ed: int = buf + ed_off;
+    if (idx >= _pe_u32(ed + 24)) { return -1; }
+    let funcs_off: int = pe_rva_to_off(buf, len, _pe_u32(ed + 28));
+    let names_off: int = pe_rva_to_off(buf, len, _pe_u32(ed + 32));
+    let ords_off: int  = pe_rva_to_off(buf, len, _pe_u32(ed + 36));
+    if (funcs_off < 0 || names_off < 0 || ords_off < 0) { return -1; }
+    let ord: int = _pe_u16(buf + ords_off + idx * 2);
+    if (out_rva_ptr != 0 && funcs_off + ord * 4 + 4 <= len) {
+        store64(out_rva_ptr, _pe_u32(buf + funcs_off + ord * 4));
+    }
+    if (out_name != 0 && name_cap > 0) {
+        let noff: int = pe_rva_to_off(buf, len, _pe_u32(buf + names_off + idx * 4));
+        if (noff < 0) { store8(out_name, 0); return 0; }
+        let k: int = 0;
+        while (k < name_cap - 1 && noff + k < len) {
+            let ch: int = load8(buf + noff + k);
+            if (ch == 0) { break; }
+            store8(out_name + k, ch);
+            k += 1;
+        }
+        store8(out_name + k, 0);
+    }
+    return 0;
+}
+
+fn pe_reloc_count(buf: int, len: int) -> int {
+    let dd: int[2];
+    if (pe_data_dir(buf, len, 5, dd) != 0 || dd[0] == 0 || dd[1] == 0) { return 0; }
+    let off: int = pe_rva_to_off(buf, len, dd[0]);
+    if (off < 0) { return -1; }
+    let pos: int = 0;
+    let total: int = 0;
+    while (pos + 8 <= dd[1] && off + pos + 8 <= len) {
+        let bsz: int = _pe_u32(buf + off + pos + 4);
+        if (bsz < 8) { break; }
+        total += (bsz - 8) / 2;
+        pos += bsz;
+    }
+    return total;
+}
+
+// Standard Windows PE header CheckSum calculation (16-bit end-around carry sum + file len)
+fn pe_checksum(buf: int, len: int) -> int {
+    if (pe_valid(buf, len) == 0) { return 0; }
+    let nt: int = pe_lfanew(buf, len);
+    let cksum_off: int = nt + 24 + 64;
+    let sum: int = 0;
+    let i: int = 0;
+    while (i + 1 < len) {
+        if (i != cksum_off && i != cksum_off + 2) {
+            sum += _pe_u16(buf + i);
+            sum = (sum & 0xFFFF) + (sum >>> 16);
+        }
+        i += 2;
+    }
+    if ((len & 1) != 0) {
+        sum += (load8(buf + len - 1) & 255);
+        sum = (sum & 0xFFFF) + (sum >>> 16);
+    }
+    sum = (sum & 0xFFFF) + (sum >>> 16);
+    return (sum + len) & 0xFFFFFFFF;
+}
+
+// Multi-section W^X PE32+ executable builder with optional .rdata (R) and .data (RW), plus KERNEL32 IAT at 0x1000.
+fn pe64_build_exe_ex(out: int, out_cap: int, image_base: int, subsystem: int,
+                     code: int, code_len: int,
+                     rdata: int, rdata_len: int,
+                     data: int, data_len: int) -> int {
+    if (out <= 0 || code <= 0 || code_len <= 0 || (image_base & 4095) != 0) { return -1; }
+    let has_r: int = (rdata != 0 && rdata_len > 0) ? 1 : 0;
+    let has_w: int = (data != 0 && data_len > 0) ? 1 : 0;
+    let nsec: int = 2 + has_r + has_w;
+    let hdr_raw: int = 0x200;
+    let idata_raw_off: int = hdr_raw;
+    let idata_raw_sz: int  = 0x200;
+    let text_raw_sz: int   = (code_len + 511) & (-512);
+    let text_raw_off: int  = idata_raw_off + idata_raw_sz;
+    let next_raw_off: int  = text_raw_off + text_raw_sz;
+    let next_rva: int      = PE64_CODE_RVA + ((code_len + 4095) & (-4096));
+
+    let rdata_rva: int = next_rva;
+    let rdata_raw_off: int = next_raw_off;
+    let rdata_raw_sz: int = has_r != 0 ? ((rdata_len + 511) & (-512)) : 0;
+    if (has_r != 0) {
+        next_raw_off += rdata_raw_sz;
+        next_rva += (rdata_len + 4095) & (-4096);
+    }
+
+    let data_rva: int = next_rva;
+    let data_raw_off: int = next_raw_off;
+    let data_raw_sz: int = has_w != 0 ? ((data_len + 511) & (-512)) : 0;
+    if (has_w != 0) {
+        next_raw_off += data_raw_sz;
+        next_rva += (data_len + 4095) & (-4096);
+    }
+
+    let total: int = next_raw_off;
+    if (total > out_cap) { return -1; }
+    mem_fill(out, total, 0);
+
+    _pe_w16(out + 0, PE_DOS_MAGIC);
+    _pe_w32(out + 0x3C, 0x40);
+    let pe: int = out + 0x40;
+    _pe_w32(pe + 0, PE_NT_SIG);
+    _pe_w16(pe + 4, PE_MACHINE_AMD64);
+    _pe_w16(pe + 6, nsec);
+    _pe_w16(pe + 20, 240);
+    _pe_w16(pe + 22, 0x0023);
+
+    let opt: int = pe + 24;
+    _pe_w16(opt + 0, PE_OPT_MAGIC_64);
+    store8(opt + 2, 14);
+    _pe_w32(opt + 4, text_raw_sz);
+    _pe_w32(opt + 8, idata_raw_sz + rdata_raw_sz + data_raw_sz);
+    _pe_w32(opt + 16, PE64_CODE_RVA);
+    _pe_w32(opt + 20, PE64_CODE_RVA);
+    _pe_w64(opt + 24, image_base);
+    _pe_w32(opt + 32, 0x1000);
+    _pe_w32(opt + 36, 0x200);
+    _pe_w16(opt + 40, 6); _pe_w16(opt + 48, 6);
+    _pe_w32(opt + 56, next_rva);
+    _pe_w32(opt + 60, hdr_raw);
+    _pe_w16(opt + 68, subsystem);
+    _pe_w16(opt + 70, 0x0100);
+    _pe_w64(opt + 72, 0x100000); _pe_w64(opt + 80, 0x10000);
+    _pe_w64(opt + 88, 0x100000); _pe_w64(opt + 96, 0x10000);
+    _pe_w32(opt + 108, 16);
+    _pe_w32(opt + 112 + 1 * 8 + 0, PE64_IDATA_RVA + 0x40); _pe_w32(opt + 112 + 1 * 8 + 4, 40);
+    _pe_w32(opt + 112 + 12 * 8 + 0, PE64_IDATA_RVA);       _pe_w32(opt + 112 + 12 * 8 + 4, 32);
+
+    let sh: int = opt + 240;
+    _pe_w_str(sh, ".idata");
+    _pe_w32(sh + 8, 0x1000); _pe_w32(sh + 12, PE64_IDATA_RVA);
+    _pe_w32(sh + 16, idata_raw_sz); _pe_w32(sh + 20, idata_raw_off); _pe_w32(sh + 36, 0xC0000040);
+    sh += 40;
+
+    _pe_w_str(sh, ".text");
+    _pe_w32(sh + 8, code_len); _pe_w32(sh + 12, PE64_CODE_RVA);
+    _pe_w32(sh + 16, text_raw_sz); _pe_w32(sh + 20, text_raw_off); _pe_w32(sh + 36, 0x60000020);
+    mem_copy(out + text_raw_off, code, code_len);
+    sh += 40;
+
+    if (has_r != 0) {
+        _pe_w_str(sh, ".rdata");
+        _pe_w32(sh + 8, rdata_len); _pe_w32(sh + 12, rdata_rva);
+        _pe_w32(sh + 16, rdata_raw_sz); _pe_w32(sh + 20, rdata_raw_off); _pe_w32(sh + 36, 0x40000040);
+        mem_copy(out + rdata_raw_off, rdata, rdata_len);
+        sh += 40;
+    }
+    if (has_w != 0) {
+        _pe_w_str(sh, ".data");
+        _pe_w32(sh + 8, data_len); _pe_w32(sh + 12, data_rva);
+        _pe_w32(sh + 16, data_raw_sz); _pe_w32(sh + 20, data_raw_off); _pe_w32(sh + 36, 0xC0000040);
+        mem_copy(out + data_raw_off, data, data_len);
+    }
+
+    let id: int = out + idata_raw_off;
+    let r_dll: int = PE64_IDATA_RVA + 0x70;
+    let r_h0: int  = PE64_IDATA_RVA + 0x80;
+    let r_h1: int  = PE64_IDATA_RVA + 0x90;
+    let r_h2: int  = PE64_IDATA_RVA + 0xA0;
+    _pe_w64(id + 0x00, r_h0); _pe_w64(id + 0x08, r_h1); _pe_w64(id + 0x10, r_h2);
+    _pe_w64(id + 0x20, r_h0); _pe_w64(id + 0x28, r_h1); _pe_w64(id + 0x30, r_h2);
+    _pe_w32(id + 0x40 + 0, PE64_IDATA_RVA + 0x20);
+    _pe_w32(id + 0x40 + 12, r_dll);
+    _pe_w32(id + 0x40 + 16, PE64_IDATA_RVA + 0x00);
+    _pe_w_str(id + 0x70, "KERNEL32.dll");
+    _pe_w_str(id + 0x82, "ExitProcess");
+    _pe_w_str(id + 0x92, "GetStdHandle");
+    _pe_w_str(id + 0xA2, "WriteFile");
+    _pe_w32(opt + 64, pe_checksum(out, total));
+    return total;
+}

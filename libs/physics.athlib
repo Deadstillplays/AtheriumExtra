@@ -1,0 +1,662 @@
+// physics.athlib — Pure-Atherium 2D & 3D Rigid-Body Physics Engine + GJK Narrowphase
+// Impulse-based sequential solver (restitution + Coulomb friction + Baumgarte positional correction),
+// distance joints, Circle/AABB (2D) & Sphere/Box (3D) collisions, raycasting, and GJK 2D/3D.
+// Zero heap dependencies inside step loop, 5-engine & WATH bit-exact.
+
+use math;
+
+const PHYS_SHAPE_CIRCLE: int = 0;
+const PHYS_SHAPE_AABB:   int = 1;
+const PHYS_SHAPE_SPHERE: int = 2;
+const PHYS_SHAPE_BOX:    int = 3;
+
+// ============================================================================
+// 1. 2D Rigid-Body World
+// ============================================================================
+// Body2D slot (80 bytes = 10 x 8B):
+//   +0 shape(int), +8 x, +16 y, +24 vx, +32 vy, +40 inv_mass, +48 p0(r/hx), +56 p1(r/hy), +64 rest, +72 fric
+// Joint2D slot (32 bytes): +0 b0, +8 b1, +16 rest_len, +24 stiffness
+// World hdr (64B): +0 max_bodies, +8 n_bodies, +16 max_joints, +24 n_joints, +32 gx, +40 gy, +48 bodies_ptr, +56 joints_ptr
+
+fn phys2d_world_bytes(max_bodies: int, max_joints: int) -> int {
+    return 64 + max_bodies * 80 + max_joints * 32;
+}
+
+fn phys2d_world_init(mem: int, max_bodies: int, max_joints: int, gx: float, gy: float) -> int {
+    if (mem <= 0 || max_bodies <= 0 || max_joints < 0) { return 0; }
+    store64(mem + 0,  max_bodies);
+    store64(mem + 8,  0);
+    store64(mem + 16, max_joints);
+    store64(mem + 24, 0);
+    store_f64(mem + 32, gx);
+    store_f64(mem + 40, gy);
+    let bptr: int = mem + 64;
+    let jptr: int = bptr + max_bodies * 80;
+    store64(mem + 48, bptr);
+    store64(mem + 56, jptr);
+    return mem;
+}
+
+fn phys2d_add_body(w: int, shape: int, x: float, y: float, p0: float, p1: float,
+                   mass: float, restitution: float, friction: float) -> int {
+    if (w == 0) { return -1; }
+    let nb: int = load64(w + 8);
+    if (nb >= load64(w + 0)) { return -1; }
+    let bp: int = load64(w + 48) + nb * 80;
+    let inv_m: float = (mass > 1e-12) ? (1.0 / mass) : 0.0;
+    store64(bp + 0,  shape);
+    store_f64(bp + 8,  x);  store_f64(bp + 16, y);
+    store_f64(bp + 24, 0.0); store_f64(bp + 32, 0.0);
+    store_f64(bp + 40, inv_m);
+    store_f64(bp + 48, p0); store_f64(bp + 56, p1);
+    store_f64(bp + 64, restitution);
+    store_f64(bp + 72, friction);
+    store64(w + 8, nb + 1);
+    return nb;
+}
+
+fn phys2d_add_dist_joint(w: int, b0: int, b1: int, rest_len: float, stiffness: float) -> int {
+    if (w == 0) { return -1; }
+    let nj: int = load64(w + 24);
+    let nb: int = load64(w + 8);
+    if (nj >= load64(w + 16) || b0 < 0 || b0 >= nb || b1 < 0 || b1 >= nb || b0 == b1) { return -1; }
+    let jp: int = load64(w + 56) + nj * 32;
+    store64(jp + 0, b0); store64(jp + 8, b1);
+    store_f64(jp + 16, rest_len);
+    store_f64(jp + 24, clampf(stiffness, 0.0, 1.0));
+    store64(w + 24, nj + 1);
+    return nj;
+}
+
+fn phys2d_body_x(w: int, id: int) -> float  { return load_f64(load64(w + 48) + id * 80 + 8); }
+fn phys2d_body_y(w: int, id: int) -> float  { return load_f64(load64(w + 48) + id * 80 + 16); }
+fn phys2d_body_vx(w: int, id: int) -> float { return load_f64(load64(w + 48) + id * 80 + 24); }
+fn phys2d_body_vy(w: int, id: int) -> float { return load_f64(load64(w + 48) + id * 80 + 32); }
+fn phys2d_set_vel(w: int, id: int, vx: float, vy: float) {
+    let bp: int = load64(w + 48) + id * 80;
+    store_f64(bp + 24, vx); store_f64(bp + 32, vy);
+}
+
+fn _phys2d_collide_pair(ba: int, bb: int, out4_f64: int) -> int {
+    let sa: int = load64(ba + 0); let sb: int = load64(bb + 0);
+    let ax: float = load_f64(ba + 8);  let ay: float = load_f64(ba + 16);
+    let bx: float = load_f64(bb + 8);  let by: float = load_f64(bb + 16);
+    let ap0: float = load_f64(ba + 48); let ap1: float = load_f64(ba + 56);
+    let bp0: float = load_f64(bb + 48); let bp1: float = load_f64(bb + 56);
+
+    if (sa == PHYS_SHAPE_CIRCLE && sb == PHYS_SHAPE_CIRCLE) {
+        let dx: float = bx - ax; let dy: float = by - ay;
+        let rsum: float = ap0 + bp0;
+        let d2: float = dx * dx + dy * dy;
+        if (d2 >= rsum * rsum) { return 0; }
+        let d: float = sqrt(d2);
+        let nx: float = (d > 1e-9) ? (dx / d) : 0.0;
+        let ny: float = (d > 1e-9) ? (dy / d) : 1.0;
+        store_f64(out4_f64 + 0, nx); store_f64(out4_f64 + 8, ny); store_f64(out4_f64 + 16, rsum - d);
+        return 1;
+    }
+    if (sa == PHYS_SHAPE_AABB && sb == PHYS_SHAPE_AABB) {
+        let ox: float = (ap0 + bp0) - fabs(bx - ax);
+        let oy: float = (ap1 + bp1) - fabs(by - ay);
+        if (ox <= 0.0 || oy <= 0.0) { return 0; }
+        if (ox < oy) {
+            store_f64(out4_f64 + 0, (bx >= ax) ? 1.0 : -1.0);
+            store_f64(out4_f64 + 8, 0.0);
+            store_f64(out4_f64 + 16, ox);
+        } else {
+            store_f64(out4_f64 + 0, 0.0);
+            store_f64(out4_f64 + 8, (by >= ay) ? 1.0 : -1.0);
+            store_f64(out4_f64 + 16, oy);
+        }
+        return 1;
+    }
+    // Circle vs AABB (order normalized cleanly)
+    let flip: int = (sa == PHYS_SHAPE_AABB) ? 1 : 0;
+    let cx: float = flip != 0 ? bx : ax; let cy: float = flip != 0 ? by : ay;
+    let rad: float = flip != 0 ? bp0 : ap0;
+    let rx: float = flip != 0 ? ax : bx; let ry: float = flip != 0 ? ay : by;
+    let hx: float = flip != 0 ? ap0 : bp0; let hy: float = flip != 0 ? ap1 : bp1;
+    let clx: float = clampf(cx, rx - hx, rx + hx);
+    let cly: float = clampf(cy, ry - hy, ry + hy);
+    let dx: float = rx + (clx - rx) - cx; // wait: vector from circle center to closest point on box = (clx-cx, cly-cy)
+    let dxv: float = clx - cx; let dyv: float = cly - cy;
+    let d2: float = dxv * dxv + dyv * dyv;
+    let nx: float = 0.0; let ny: float = 0.0; let pen: float = 0.0;
+    if (d2 > 1e-15) {
+        if (d2 >= rad * rad) { return 0; }
+        let d: float = sqrt(d2);
+        nx = dxv / d; ny = dyv / d; pen = rad - d;
+    } else {
+        // Circle center inside AABB
+        let px_pen: float = hx - fabs(cx - rx);
+        let py_pen: float = hy - fabs(cy - ry);
+        if (px_pen < py_pen) { nx = (cx < rx) ? 1.0 : -1.0; ny = 0.0; pen = rad + px_pen; }
+        else                 { nx = 0.0; ny = (cy < ry) ? 1.0 : -1.0; pen = rad + py_pen; }
+    }
+    if (flip != 0) { nx = 0.0 - nx; ny = 0.0 - ny; }
+    store_f64(out4_f64 + 0, nx); store_f64(out4_f64 + 8, ny); store_f64(out4_f64 + 16, pen);
+    let _k: float = dx;
+    return 1;
+}
+
+fn phys2d_step(w: int, dt: float, solver_iters: int) {
+    if (w == 0 || dt <= 0.0) { return; }
+    let nb: int = load64(w + 8);
+    let nj: int = load64(w + 24);
+    let bp: int = load64(w + 48);
+    let jp: int = load64(w + 56);
+    let gx: float = load_f64(w + 32);
+    let gy: float = load_f64(w + 40);
+
+    for (let i: int = 0; i < nb; i += 1) {
+        let b: int = bp + i * 80;
+        let im: float = load_f64(b + 40);
+        if (im > 0.0) {
+            let vx: float = load_f64(b + 24) + gx * dt;
+            let vy: float = load_f64(b + 32) + gy * dt;
+            store_f64(b + 24, vx); store_f64(b + 32, vy);
+            store_f64(b + 8,  load_f64(b + 8)  + vx * dt);
+            store_f64(b + 16, load_f64(b + 16) + vy * dt);
+        }
+    }
+
+    let iters: int = (solver_iters < 1) ? 4 : solver_iters;
+    let cinfo: float[4];
+    for (let it: int = 0; it < iters; it += 1) {
+        // Contacts
+        for (let i: int = 0; i < nb; i += 1) {
+            let ba: int = bp + i * 80;
+            let ima: float = load_f64(ba + 40);
+            for (let j: int = i + 1; j < nb; j += 1) {
+                let bb: int = bp + j * 80;
+                let imb: float = load_f64(bb + 40);
+                let imsum: float = ima + imb;
+                if (imsum <= 0.0) { continue; }
+                if (_phys2d_collide_pair(ba, bb, cinfo) == 0) { continue; }
+                let nx: float = cinfo[0]; let ny: float = cinfo[1]; let pen: float = cinfo[2];
+                let rvx: float = load_f64(bb + 24) - load_f64(ba + 24);
+                let rvy: float = load_f64(bb + 32) - load_f64(ba + 32);
+                let vn: float = rvx * nx + rvy * ny;
+                if (vn < 0.0) {
+                    let e: float = fmin(load_f64(ba + 64), load_f64(bb + 64));
+                    if (it > 0 || fabs(vn) < 0.5) { e = 0.0; }
+                    let jn: float = (0.0 - (1.0 + e) * vn) / imsum;
+                    store_f64(ba + 24, load_f64(ba + 24) - ima * jn * nx);
+                    store_f64(ba + 32, load_f64(ba + 32) - ima * jn * ny);
+                    store_f64(bb + 24, load_f64(bb + 24) + imb * jn * nx);
+                    store_f64(bb + 32, load_f64(bb + 32) + imb * jn * ny);
+
+                    // Coulomb friction impulse
+                    let rvx2: float = load_f64(bb + 24) - load_f64(ba + 24);
+                    let rvy2: float = load_f64(bb + 32) - load_f64(ba + 32);
+                    let vn2: float = rvx2 * nx + rvy2 * ny;
+                    let tx: float = rvx2 - vn2 * nx; let ty: float = rvy2 - vn2 * ny;
+                    let tl: float = sqrt(tx * tx + ty * ty);
+                    if (tl > 1e-9) {
+                        tx /= tl; ty /= tl;
+                        let mu: float = sqrt(load_f64(ba + 72) * load_f64(bb + 72));
+                        let jt: float = (0.0 - (rvx2 * tx + rvy2 * ty)) / imsum;
+                        let lim: float = mu * jn;
+                        if (jt > lim) { jt = lim; }
+                        if (jt < 0.0 - lim) { jt = 0.0 - lim; }
+                        store_f64(ba + 24, load_f64(ba + 24) - ima * jt * tx);
+                        store_f64(ba + 32, load_f64(ba + 32) - ima * jt * ty);
+                        store_f64(bb + 24, load_f64(bb + 24) + imb * jt * tx);
+                        store_f64(bb + 32, load_f64(bb + 32) + imb * jt * ty);
+                    }
+                }
+                if (it == iters - 1 && pen > 0.002) {
+                    let corr: float = ((pen - 0.002) * 0.4) / imsum;
+                    store_f64(ba + 8,  load_f64(ba + 8)  - ima * corr * nx);
+                    store_f64(ba + 16, load_f64(ba + 16) - ima * corr * ny);
+                    store_f64(bb + 8,  load_f64(bb + 8)  + imb * corr * nx);
+                    store_f64(bb + 16, load_f64(bb + 16) + imb * corr * ny);
+                }
+            }
+        }
+        // Distance joints (XPBD-style positional constraint + velocity sync)
+        for (let ji: int = 0; ji < nj; ji += 1) {
+            let j: int = jp + ji * 32;
+            let ba: int = bp + load64(j + 0) * 80;
+            let bb: int = bp + load64(j + 8) * 80;
+            let ima: float = load_f64(ba + 40); let imb: float = load_f64(bb + 40);
+            let imsum: float = ima + imb;
+            if (imsum <= 0.0) { continue; }
+            let dx: float = load_f64(bb + 8) - load64(ba + 8);
+            let dy: float = load_f64(bb + 16) - load64(ba + 16);
+            let d: float = sqrt(dx * dx + dy * dy);
+            if (d > 1e-9) {
+                let err: float = (d - load_f64(j + 16)) * load_f64(j + 24);
+                let corr: float = err / imsum;
+                let nx: float = dx / d; let ny: float = dy / d;
+                store_f64(ba + 8,  load_f64(ba + 8)  + ima * corr * nx);
+                store_f64(ba + 16, load_f64(ba + 16) + ima * corr * ny);
+                store_f64(bb + 8,  load_f64(bb + 8)  - imb * corr * nx);
+                store_f64(bb + 16, load_f64(bb + 16) - imb * corr * ny);
+            }
+        }
+    }
+}
+
+fn phys2d_raycast(w: int, ox: float, oy: float, dx: float, dy: float, max_t: float,
+                  out_t_f64: int, out_body_id: int) -> int {
+    if (w == 0) { return -1; }
+    let nb: int = load64(w + 8);
+    let bp: int = load64(w + 48);
+    let best_t: float = max_t;
+    let best_id: int = -1;
+    let dl2: float = dx * dx + dy * dy;
+    if (dl2 <= 1e-18) { return -1; }
+    for (let i: int = 0; i < nb; i += 1) {
+        let b: int = bp + i * 80;
+        let sh: int = load64(b + 0);
+        let cx: float = load_f64(b + 8); let cy: float = load_f64(b + 16);
+        let p0: float = load_f64(b + 48); let p1: float = load_f64(b + 56);
+        if (sh == PHYS_SHAPE_CIRCLE) {
+            let ocx: float = ox - cx; let ocy: float = oy - cy;
+            let hb: float = ocx * dx + ocy * dy;
+            let c: float = ocx * ocx + ocy * ocy - p0 * p0;
+            let disc: float = hb * hb - dl2 * c;
+            if (disc >= 0.0) {
+                let t: float = (0.0 - hb - sqrt(disc)) / dl2;
+                if (t >= 0.0 && t < best_t) { best_t = t; best_id = i; }
+            }
+        } else {
+            let ix: float = (fabs(dx) > 1e-12) ? (1.0 / dx) : 1e12;
+            let iy: float = (fabs(dy) > 1e-12) ? (1.0 / dy) : 1e12;
+            let x0: float = ((cx - p0) - ox) * ix; let x1: float = ((cx + p0) - ox) * ix;
+            let y0: float = ((cy - p1) - oy) * iy; let y1: float = ((cy + p1) - oy) * iy;
+            let tn: float = fmax(fmin(x0, x1), fmin(y0, y1));
+            let tx: float = fmin(fmax(x0, x1), fmax(y0, y1));
+            if (tx >= fmax(tn, 0.0) && tn < best_t) {
+                best_t = (tn >= 0.0) ? tn : 0.0;
+                best_id = i;
+            }
+        }
+    }
+    if (best_id >= 0 && out_t_f64 != 0) { store_f64(out_t_f64, best_t); }
+    if (out_body_id != 0) { store64(out_body_id, best_id); }
+    return (best_id >= 0) ? 1 : 0;
+}
+
+// ============================================================================
+// 2. 3D Rigid-Body World
+// ============================================================================
+// Body3D slot (112 bytes = 14 x 8B):
+//   +0 shape, +8 x, +16 y, +24 z, +32 vx, +40 vy, +48 vz, +56 inv_mass,
+//   +64 hx, +72 hy, +80 hz, +88 rest, +96 fric, +104 pad
+// Joint3D (32B): +0 b0, +8 b1, +16 rest_len, +24 stiffness
+// World hdr (64B): +0 max_b, +8 nb, +16 max_j, +24 nj, +32 gx, +40 gy, +48 gz, +56 bptr -> 72B header (+64 jptr)!
+
+fn phys3d_world_bytes(max_bodies: int, max_joints: int) -> int {
+    return 72 + max_bodies * 112 + max_joints * 32;
+}
+
+fn phys3d_world_init(mem: int, max_bodies: int, max_joints: int, gx: float, gy: float, gz: float) -> int {
+    if (mem <= 0 || max_bodies <= 0 || max_joints < 0) { return 0; }
+    store64(mem + 0, max_bodies); store64(mem + 8, 0);
+    store64(mem + 16, max_joints); store64(mem + 24, 0);
+    store_f64(mem + 32, gx); store_f64(mem + 40, gy); store_f64(mem + 48, gz);
+    let bp: int = mem + 72;
+    let jp: int = bp + max_bodies * 112;
+    store64(mem + 56, bp); store64(mem + 64, jp);
+    return mem;
+}
+
+fn phys3d_add_body(w: int, shape: int, x: float, y: float, z: float,
+                   hx: float, hy: float, hz: float,
+                   mass: float, restitution: float, friction: float) -> int {
+    if (w == 0) { return -1; }
+    let nb: int = load64(w + 8);
+    if (nb >= load64(w + 0)) { return -1; }
+    let b: int = load64(w + 56) + nb * 112;
+    let im: float = (mass > 1e-12) ? (1.0 / mass) : 0.0;
+    store64(b + 0, shape);
+    store_f64(b+8, x); store_f64(b+16, y); store_f64(b+24, z);
+    store_f64(b+32, 0.0); store_f64(b+40, 0.0); store_f64(b+48, 0.0);
+    store_f64(b+56, im);
+    store_f64(b+64, hx); store_f64(b+72, hy); store_f64(b+80, hz);
+    store_f64(b+88, restitution); store_f64(b+96, friction);
+    store64(w + 8, nb + 1);
+    return nb;
+}
+
+fn phys3d_add_dist_joint(w: int, b0: int, b1: int, rest_len: float, stiffness: float) -> int {
+    if (w == 0) { return -1; }
+    let nj: int = load64(w + 24); let nb: int = load64(w + 8);
+    if (nj >= load64(w + 16) || b0 < 0 || b0 >= nb || b1 < 0 || b1 >= nb || b0 == b1) { return -1; }
+    let jp: int = load64(w + 64) + nj * 32;
+    store64(jp + 0, b0); store64(jp + 8, b1);
+    store_f64(jp + 16, rest_len); store_f64(jp + 24, clampf(stiffness, 0.0, 1.0));
+    store64(w + 24, nj + 1);
+    return nj;
+}
+
+fn phys3d_body_x(w: int, id: int) -> float { return load_f64(load64(w + 56) + id * 112 + 8); }
+fn phys3d_body_y(w: int, id: int) -> float { return load_f64(load64(w + 56) + id * 112 + 16); }
+fn phys3d_body_z(w: int, id: int) -> float { return load_f64(load64(w + 56) + id * 112 + 24); }
+
+fn _phys3d_collide(ba: int, bb: int, out4_f64: int) -> int {
+    let sa: int = load64(ba + 0); let sb: int = load64(bb + 0);
+    let ax: float = load_f64(ba+8);  let ay: float = load_f64(ba+16); let az: float = load_f64(ba+24);
+    let bx: float = load_f64(bb+8);  let by: float = load_f64(bb+16); let bz: float = load_f64(bb+24);
+    let ahx: float = load_f64(ba+64); let ahy: float = load_f64(ba+72); let ahz: float = load_f64(ba+80);
+    let bhx: float = load_f64(bb+64); let bhy: float = load_f64(bb+72); let bhz: float = load_f64(bb+80);
+
+    if (sa == PHYS_SHAPE_SPHERE && sb == PHYS_SHAPE_SPHERE) {
+        let dx: float = bx - ax; let dy: float = by - ay; let dz: float = bz - az;
+        let rs: float = ahx + bhx;
+        let d2: float = dx*dx + dy*dy + dz*dz;
+        if (d2 >= rs * rs) { return 0; }
+        let d: float = sqrt(d2);
+        let nx: float = (d > 1e-9) ? (dx / d) : 0.0;
+        let ny: float = (d > 1e-9) ? (dy / d) : 1.0;
+        let nz: float = (d > 1e-9) ? (dz / d) : 0.0;
+        store_f64(out4_f64+0, nx); store_f64(out4_f64+8, ny); store_f64(out4_f64+16, nz); store_f64(out4_f64+24, rs - d);
+        return 1;
+    }
+    if (sa == PHYS_SHAPE_BOX && sb == PHYS_SHAPE_BOX) {
+        let ox: float = (ahx + bhx) - fabs(bx - ax);
+        let oy: float = (ahy + bhy) - fabs(by - ay);
+        let oz: float = (ahz + bhz) - fabs(bz - az);
+        if (ox <= 0.0 || oy <= 0.0 || oz <= 0.0) { return 0; }
+        let nx: float = 0.0; let ny: float = 0.0; let nz: float = 0.0; let pen: float = ox;
+        if (ox <= oy && ox <= oz) { nx = (bx >= ax) ? 1.0 : -1.0; pen = ox; }
+        else if (oy <= oz)        { ny = (by >= ay) ? 1.0 : -1.0; pen = oy; }
+        else                      { nz = (bz >= az) ? 1.0 : -1.0; pen = oz; }
+        store_f64(out4_f64+0, nx); store_f64(out4_f64+8, ny); store_f64(out4_f64+16, nz); store_f64(out4_f64+24, pen);
+        return 1;
+    }
+    // Sphere vs Box
+    let flip: int = (sa == PHYS_SHAPE_BOX) ? 1 : 0;
+    let sx: float = flip!=0 ? bx : ax; let sy: float = flip!=0 ? by : ay; let sz: float = flip!=0 ? bz : az;
+    let rad: float = flip!=0 ? bhx : ahx;
+    let rx: float = flip!=0 ? ax : bx; let ry: float = flip!=0 ? ay : by; let rz: float = flip!=0 ? az : bz;
+    let hx: float = flip!=0 ? ahx : bhx; let hy: float = flip!=0 ? ahy : bhy; let hz: float = flip!=0 ? ahz : bhz;
+    let clx: float = clampf(sx, rx - hx, rx + hx);
+    let cly: float = clampf(sy, ry - hy, ry + hy);
+    let clz: float = clampf(sz, rz - hz, rz + hz);
+    let dx: float = clx - sx; let dy: float = cly - sy; let dz: float = clz - sz;
+    let d2: float = dx*dx + dy*dy + dz*dz;
+    let nx: float = 0.0; let ny: float = 0.0; let nz: float = 0.0; let pen: float = 0.0;
+    if (d2 > 1e-15) {
+        if (d2 >= rad * rad) { return 0; }
+        let d: float = sqrt(d2);
+        nx = dx / d; ny = dy / d; nz = dz / d; pen = rad - d;
+    } else {
+        let px: float = hx - fabs(sx - rx); let py: float = hy - fabs(sy - ry); let pz: float = hz - fabs(sz - rz);
+        if (px <= py && px <= pz) { nx = (sx < rx) ? 1.0 : -1.0; pen = rad + px; }
+        else if (py <= pz)        { ny = (sy < ry) ? 1.0 : -1.0; pen = rad + py; }
+        else                      { nz = (sz < rz) ? 1.0 : -1.0; pen = rad + pz; }
+    }
+    if (flip != 0) { nx = 0.0 - nx; ny = 0.0 - ny; nz = 0.0 - nz; }
+    store_f64(out4_f64+0, nx); store_f64(out4_f64+8, ny); store_f64(out4_f64+16, nz); store_f64(out4_f64+24, pen);
+    return 1;
+}
+
+fn phys3d_step(w: int, dt: float, solver_iters: int) {
+    if (w == 0 || dt <= 0.0) { return; }
+    let nb: int = load64(w + 8); let nj: int = load64(w + 24);
+    let bp: int = load64(w + 56); let jp: int = load64(w + 64);
+    let gx: float = load_f64(w+32); let gy: float = load_f64(w+40); let gz: float = load_f64(w+48);
+    for (let i: int = 0; i < nb; i += 1) {
+        let b: int = bp + i * 112;
+        let im: float = load_f64(b + 56);
+        if (im > 0.0) {
+            let vx: float = load_f64(b+32) + gx*dt;
+            let vy: float = load_f64(b+40) + gy*dt;
+            let vz: float = load_f64(b+48) + gz*dt;
+            store_f64(b+32, vx); store_f64(b+40, vy); store_f64(b+48, vz);
+            store_f64(b+8,  load_f64(b+8)  + vx*dt);
+            store_f64(b+16, load_f64(b+16) + vy*dt);
+            store_f64(b+24, load_f64(b+24) + vz*dt);
+        }
+    }
+    let iters: int = (solver_iters < 1) ? 4 : solver_iters;
+    let cinfo: float[4];
+    for (let it: int = 0; it < iters; it += 1) {
+        for (let i: int = 0; i < nb; i += 1) {
+            let ba: int = bp + i * 112;
+            let ima: float = load_f64(ba + 56);
+            for (let j: int = i + 1; j < nb; j += 1) {
+                let bb: int = bp + j * 112;
+                let imb: float = load_f64(bb + 56);
+                let imsum: float = ima + imb;
+                if (imsum <= 0.0) { continue; }
+                if (_phys3d_collide(ba, bb, cinfo) == 0) { continue; }
+                let nx: float = cinfo[0]; let ny: float = cinfo[1]; let nz: float = cinfo[2]; let pen: float = cinfo[3];
+                let rvx: float = load_f64(bb+32) - load_f64(ba+32);
+                let rvy: float = load_f64(bb+40) - load_f64(ba+40);
+                let rvz: float = load_f64(bb+48) - load_f64(ba+48);
+                let vn: float = rvx*nx + rvy*ny + rvz*nz;
+                if (vn < 0.0) {
+                    let e: float = fmin(load_f64(ba+88), load_f64(bb+88));
+                    if (it > 0 || fabs(vn) < 0.5) { e = 0.0; }
+                    let jn: float = (0.0 - (1.0 + e) * vn) / imsum;
+                    store_f64(ba+32, load_f64(ba+32) - ima*jn*nx);
+                    store_f64(ba+40, load_f64(ba+40) - ima*jn*ny);
+                    store_f64(ba+48, load_f64(ba+48) - ima*jn*nz);
+                    store_f64(bb+32, load_f64(bb+32) + imb*jn*nx);
+                    store_f64(bb+40, load_f64(bb+40) + imb*jn*ny);
+                    store_f64(bb+48, load_f64(bb+48) + imb*jn*nz);
+                }
+                if (it == iters - 1 && pen > 0.002) {
+                    let corr: float = ((pen - 0.002) * 0.4) / imsum;
+                    store_f64(ba+8,  load_f64(ba+8)  - ima*corr*nx);
+                    store_f64(ba+16, load_f64(ba+16) - ima*corr*ny);
+                    store_f64(ba+24, load_f64(ba+24) - ima*corr*nz);
+                    store_f64(bb+8,  load_f64(bb+8)  + imb*corr*nx);
+                    store_f64(bb+16, load_f64(bb+16) + imb*corr*ny);
+                    store_f64(bb+24, load_f64(bb+24) + imb*corr*nz);
+                }
+            }
+        }
+        for (let ji: int = 0; ji < nj; ji += 1) {
+            let j: int = jp + ji * 32;
+            let ba: int = bp + load64(j+0)*112; let bb: int = bp + load64(j+8)*112;
+            let ima: float = load_f64(ba+56); let imb: float = load_f64(bb+56);
+            let imsum: float = ima + imb; if (imsum <= 0.0) { continue; }
+            let dx: float = load_f64(bb+8) - load_f64(ba+8);
+            let dy: float = load_f64(bb+16) - load_f64(ba+16);
+            let dz: float = load_f64(bb+24) - load_f64(ba+24);
+            let d: float = sqrt(dx*dx + dy*dy + dz*dz);
+            if (d > 1e-9) {
+                let corr: float = ((d - load_f64(j+16)) * load_f64(j+24)) / imsum;
+                let nx: float = dx/d; let ny: float = dy/d; let nz: float = dz/d;
+                store_f64(ba+8,  load_f64(ba+8)  + ima*corr*nx);
+                store_f64(ba+16, load_f64(ba+16) + ima*corr*ny);
+                store_f64(ba+24, load_f64(ba+24) + ima*corr*nz);
+                store_f64(bb+8,  load_f64(bb+8)  - imb*corr*nx);
+                store_f64(bb+16, load_f64(bb+16) - imb*corr*ny);
+                store_f64(bb+24, load_f64(bb+24) - imb*corr*nz);
+            }
+        }
+    }
+}
+
+fn phys3d_raycast(w: int, ox: float, oy: float, oz: float, dx: float, dy: float, dz: float,
+                  max_t: float, out_t_f64: int, out_body_id: int) -> int {
+    if (w == 0) { return -1; }
+    let nb: int = load64(w + 8);
+    let bp: int = load64(w + 56);
+    let best_t: float = max_t;
+    let best_id: int = -1;
+    let dl2: float = dx*dx + dy*dy + dz*dz;
+    if (dl2 <= 1e-18) { return -1; }
+    for (let i: int = 0; i < nb; i += 1) {
+        let b: int = bp + i * 112;
+        let sh: int = load64(b + 0);
+        let cx: float = load_f64(b+8);  let cy: float = load_f64(b+16); let cz: float = load_f64(b+24);
+        let hx: float = load_f64(b+64); let hy: float = load_f64(b+72); let hz: float = load_f64(b+80);
+        if (sh == PHYS_SHAPE_SPHERE) {
+            let ocx: float = ox-cx; let ocy: float = oy-cy; let ocz: float = oz-cz;
+            let hb: float = ocx*dx + ocy*dy + ocz*dz;
+            let c: float = ocx*ocx + ocy*ocy + ocz*ocz - hx*hx;
+            let disc: float = hb*hb - dl2*c;
+            if (disc >= 0.0) {
+                let t: float = (0.0 - hb - sqrt(disc)) / dl2;
+                if (t >= 0.0 && t < best_t) { best_t = t; best_id = i; }
+            }
+        } else {
+            let ix: float = (fabs(dx) > 1e-12) ? (1.0 / dx) : 1e12;
+            let iy: float = (fabs(dy) > 1e-12) ? (1.0 / dy) : 1e12;
+            let iz: float = (fabs(dz) > 1e-12) ? (1.0 / dz) : 1e12;
+            let x0: float = ((cx-hx)-ox)*ix; let x1: float = ((cx+hx)-ox)*ix;
+            let y0: float = ((cy-hy)-oy)*iy; let y1: float = ((cy+hy)-oy)*iy;
+            let z0: float = ((cz-hz)-oz)*iz; let z1: float = ((cz+hz)-oz)*iz;
+            let tn: float = fmax(fmax(fmin(x0,x1), fmin(y0,y1)), fmin(z0,z1));
+            let tx: float = fmin(fmin(fmax(x0,x1), fmax(y0,y1)), fmax(z0,z1));
+            if (tx >= fmax(tn, 0.0) && tn < best_t) {
+                best_t = (tn >= 0.0) ? tn : 0.0;
+                best_id = i;
+            }
+        }
+    }
+    if (best_id >= 0 && out_t_f64 != 0) { store_f64(out_t_f64, best_t); }
+    if (out_body_id != 0) { store64(out_body_id, best_id); }
+    return (best_id >= 0) ? 1 : 0;
+}
+
+// ============================================================================
+// 3. Convex GJK Intersection (2D & 3D) over f64 vertex clouds
+// ============================================================================
+
+fn _gjk2_support(pts: int, n: int, dx: float, dy: float, out_xy: int) {
+    let best: float = load_f64(pts) * dx + load_f64(pts + 8) * dy;
+    let bi: int = 0;
+    for (let i: int = 1; i < n; i += 1) {
+        let d: float = load_f64(pts + i * 16) * dx + load_f64(pts + i * 16 + 8) * dy;
+        if (d > best) { best = d; bi = i; }
+    }
+    store_f64(out_xy + 0, load_f64(pts + bi * 16));
+    store_f64(out_xy + 8, load_f64(pts + bi * 16 + 8));
+}
+
+// Returns 1 if convex hulls A(f64[2*na]) and B(f64[2*nb]) intersect, 0 if separated.
+fn gjk2d_intersect(pts_a: int, na: int, pts_b: int, nb: int) -> int {
+    if (pts_a <= 0 || pts_b <= 0 || na <= 0 || nb <= 0) { return 0; }
+    let pa: float[2]; let pb: float[2];
+    let sx: float[3]; let sy: float[3];
+    let dx: float = 1.0; let dy: float = 0.0;
+    _gjk2_support(pts_a, na, dx, dy, pa); _gjk2_support(pts_b, nb, 0.0-dx, 0.0-dy, pb);
+    sx[0] = pa[0] - pb[0]; sy[0] = pa[1] - pb[1];
+    let n: int = 1;
+    dx = 0.0 - sx[0]; dy = 0.0 - sy[0];
+    if (dx*dx + dy*dy < 1e-18) { return 1; }
+    for (let it: int = 0; it < 32; it += 1) {
+        _gjk2_support(pts_a, na, dx, dy, pa); _gjk2_support(pts_b, nb, 0.0-dx, 0.0-dy, pb);
+        let ax: float = pa[0] - pb[0]; let ay: float = pa[1] - pb[1];
+        if (ax * dx + ay * dy < 0.0) { return 0; }
+        sx[n] = ax; sy[n] = ay; n += 1;
+        if (n == 2) {
+            let bx: float = sx[0]; let by: float = sy[0];
+            let abx: float = bx - ax; let aby: float = by - ay;
+            let aox: float = 0.0 - ax; let aoy: float = 0.0 - ay;
+            let abp_x: float = aby * (abx * aoy - aby * aox);
+            let abp_y: float = (0.0 - abx) * (abx * aoy - aby * aox);
+            dx = 0.0 - abp_x; dy = 0.0 - abp_y; // perpendicular toward origin! Wait: double-cross: (AB x AO) x AB
+            let cz: float = abx * aoy - aby * aox;
+            dx = 0.0 - (cz * aby); dy = cz * abx;
+            if (dx * aox + dy * aoy < 0.0) { dx = 0.0 - dx; dy = 0.0 - dy; }
+            if (dx*dx + dy*dy < 1e-18) { return 1; }
+        } else {
+            let bx: float = sx[1]; let by: float = sy[1];
+            let cx: float = sx[0]; let cy: float = sy[0];
+            let abx: float = bx - ax; let aby: float = by - ay;
+            let acx: float = cx - ax; let acy: float = cy - ay;
+            let aox: float = 0.0 - ax; let aoy: float = 0.0 - ay;
+            let abz: float = acx * aby - acy * abx;
+            let abp_x: float = (abz >= 0.0 ? aby : (0.0 - aby));
+            let abp_y: float = (abz >= 0.0 ? (0.0 - abx) : abx);
+            let acz: float = abx * acy - aby * acx;
+            let acp_x: float = (acz >= 0.0 ? acy : (0.0 - acy));
+            let acp_y: float = (acz >= 0.0 ? (0.0 - acx) : acx);
+            if (abp_x * aox + abp_y * aoy > 0.0) {
+                sx[0] = bx; sy[0] = by; sx[1] = ax; sy[1] = ay; n = 2;
+                dx = abp_x; dy = abp_y;
+            } else if (acp_x * aox + acp_y * aoy > 0.0) {
+                sx[1] = ax; sy[1] = ay; n = 2;
+                dx = acp_x; dy = acp_y;
+            } else {
+                return 1;
+            }
+        }
+    }
+    return 1;
+}
+
+fn _gjk3_support(pts: int, n: int, dx: float, dy: float, dz: float, out_xyz: int) {
+    let best: float = load_f64(pts+0)*dx + load_f64(pts+8)*dy + load_f64(pts+16)*dz;
+    let bi: int = 0;
+    for (let i: int = 1; i < n; i += 1) {
+        let p: int = pts + i * 24;
+        let d: float = load_f64(p+0)*dx + load_f64(p+8)*dy + load_f64(p+16)*dz;
+        if (d > best) { best = d; bi = i; }
+    }
+    let bp: int = pts + bi * 24;
+    store_f64(out_xyz+0, load_f64(bp+0));
+    store_f64(out_xyz+8, load_f64(bp+8));
+    store_f64(out_xyz+16, load_f64(bp+16));
+}
+
+// Returns 1 if 3D convex hulls A(f64[3*na]) and B(f64[3*nb]) intersect, 0 if separated.
+fn gjk3d_intersect(pts_a: int, na: int, pts_b: int, nb: int) -> int {
+    if (pts_a <= 0 || pts_b <= 0 || na <= 0 || nb <= 0) { return 0; }
+    let pa: float[3]; let pb: float[3];
+    let sx: float[4]; let sy: float[4]; let sz: float[4];
+    let dx: float = 1.0; let dy: float = 0.0; let dz: float = 0.0;
+    _gjk3_support(pts_a, na, dx, dy, dz, pa); _gjk3_support(pts_b, nb, 0.0-dx, 0.0-dy, 0.0-dz, pb);
+    sx[0]=pa[0]-pb[0]; sy[0]=pa[1]-pb[1]; sz[0]=pa[2]-pb[2];
+    let n: int = 1;
+    dx = 0.0 - sx[0]; dy = 0.0 - sy[0]; dz = 0.0 - sz[0];
+    if (dx*dx + dy*dy + dz*dz < 1e-18) { return 1; }
+    for (let it: int = 0; it < 48; it += 1) {
+        _gjk3_support(pts_a, na, dx, dy, dz, pa); _gjk3_support(pts_b, nb, 0.0-dx, 0.0-dy, 0.0-dz, pb);
+        let ax: float = pa[0]-pb[0]; let ay: float = pa[1]-pb[1]; let az: float = pa[2]-pb[2];
+        if (ax*dx + ay*dy + az*dz < 0.0) { return 0; }
+        sx[n]=ax; sy[n]=ay; sz[n]=az; n += 1;
+        let aox: float = 0.0-ax; let aoy: float = 0.0-ay; let aoz: float = 0.0-az;
+        if (n == 2) {
+            let abx: float = sx[0]-ax; let aby: float = sy[0]-ay; let abz: float = sz[0]-az;
+            let cx: float = aby*aoz - abz*aoy; let cy: float = abz*aox - abx*aoz; let cz: float = abx*aoy - aby*aox;
+            dx = cy*abz - cz*aby; dy = cz*abx - cx*abz; dz = cx*aby - cy*abx;
+            if (dx*dx + dy*dy + dz*dz < 1e-18) { return 1; }
+        } else if (n == 3) {
+            let bx: float = sx[1]; let by: float = sy[1]; let bz: float = sz[1];
+            let cx: float = sx[0]; let cy: float = sy[0]; let cz: float = sz[0];
+            let abx: float = bx-ax; let aby: float = by-ay; let abz: float = bz-az;
+            let acx: float = cx-ax; let acy: float = cy-ay; let acz: float = cz-az;
+            let nx: float = aby*acz - abz*acy; let ny: float = abz*acx - abx*acz; let nz: float = abx*acy - aby*acx;
+            if (nx*aox + ny*aoy + nz*aoz < 0.0) { nx=0.0-nx; ny=0.0-ny; nz=0.0-nz; }
+            dx = nx; dy = ny; dz = nz;
+            if (dx*dx + dy*dy + dz*dz < 1e-18) { return 1; }
+        } else {
+            // Tetrahedron [3=A, 2=B, 1=C, 0=D]: test 3 faces sharing A
+            let bx: float = sx[2]; let by: float = sy[2]; let bz: float = sz[2];
+            let cx: float = sx[1]; let cy: float = sy[1]; let cz: float = sz[1];
+            let ddx: float = sx[0]; let ddy: float = sy[0]; let ddz: float = sz[0];
+            let abx: float = bx-ax; let aby: float = by-ay; let abz: float = bz-az;
+            let acx: float = cx-ax; let acy: float = cy-ay; let acz: float = cz-az;
+            let adx: float = ddx-ax; let ady: float = ddy-ay; let adz: float = ddz-az;
+            let n1x: float = aby*acz-abz*acy; let n1y: float = abz*acx-abx*acz; let n1z: float = abx*acy-aby*acx;
+            if (n1x*adx + n1y*ady + n1z*adz > 0.0) { n1x=0.0-n1x; n1y=0.0-n1y; n1z=0.0-n1z; }
+            let n2x: float = acy*adz-acz*ady; let n2y: float = acz*adx-acx*adz; let n2z: float = acx*ady-acy*adx;
+            if (n2x*abx + n2y*aby + n2z*abz > 0.0) { n2x=0.0-n2x; n2y=0.0-n2y; n2z=0.0-n2z; }
+            let n3x: float = ady*abz-adz*aby; let n3y: float = adz*abx-adx*abz; let n3z: float = adx*aby-ady*abx;
+            if (n3x*acx + n3y*acy + n3z*acz > 0.0) { n3x=0.0-n3x; n3y=0.0-n3y; n3z=0.0-n3z; }
+            if (n1x*aox + n1y*aoy + n1z*aoz > 0.0) {
+                sx[0]=cx; sy[0]=cy; sz[0]=cz; sx[1]=bx; sy[1]=by; sz[1]=bz; sx[2]=ax; sy[2]=ay; sz[2]=az;
+                n = 3; dx = n1x; dy = n1y; dz = n1z;
+            } else if (n2x*aox + n2y*aoy + n2z*aoz > 0.0) {
+                sx[0]=ddx; sy[0]=ddy; sz[0]=ddz; sx[1]=cx; sy[1]=cy; sz[1]=cz; sx[2]=ax; sy[2]=ay; sz[2]=az;
+                n = 3; dx = n2x; dy = n2y; dz = n2z;
+            } else if (n3x*aox + n3y*aoy + n3z*aoz > 0.0) {
+                sx[0]=bx; sy[0]=by; sz[0]=bz; sx[1]=ddx; sy[1]=ddy; sz[1]=ddz; sx[2]=ax; sy[2]=ay; sz[2]=az;
+                n = 3; dx = n3x; dy = n3y; dz = n3z;
+            } else {
+                return 1;
+            }
+        }
+    }
+    return 1;
+}

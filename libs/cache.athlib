@@ -1,0 +1,493 @@
+// cache.athlib — O(1) LRU+TTL Cache, Bloom Filter, Count-Min Sketch, HyperLogLog & Consistent Hash Ring
+// Pure-Atherium, zero libc, 5-engine & WATH bit-exact.
+
+use alloc;
+use math;
+
+inline fn _ca_hash64(ptr: int, len: int, seed: int) -> int {
+    let h: int = seed ^ (-6010818015772377051);
+    let i: int = 0;
+    while (i + 8 <= len) {
+        let k: int = load64(ptr + i);
+        k = (k ^ (k >>> 30)) * (-4658895280553007687);
+        h = (h ^ k) * (-7723592293110705685);
+        h = (h << 31) | (h >>> 33);
+        i += 8;
+    }
+    while (i < len) {
+        h = (h ^ (load8(ptr + i) & 255)) * 1099511628211;
+        i += 1;
+    }
+    h = (h ^ (h >>> 33)) * (-49064778989728563);
+    h = (h ^ (h >>> 33)) * (-4265267296055464877);
+    return h ^ (h >>> 33);
+}
+
+// ============================================================================
+// 1. O(1) LRU Cache with Optional Per-Entry TTL
+// ============================================================================
+// Node (56B): +0 key, +8 val, +16 expire_ms (-1=never), +24 prev_idx, +32 next_idx, +40 hnext, +48 used
+// Header (64B): +0 heap, +8 cap, +16 count, +24 head_lru, +32 tail_lru, +40 evictions, +48 buckets, +56 nodes
+
+const _LRU_NODE_SZ: int = 56;
+
+fn lru_new(h: int, cap: int) -> int {
+    if (h == 0 || cap <= 0) { return 0; }
+    let c: int = cap;
+    let bcnt: int = 16;
+    while (bcnt < c * 2 && bcnt < 1048576) { bcnt *= 2; }
+    let lc: int = heap_alloc(h, 64);
+    if (lc == 0) { return 0; }
+    let bkts: int = heap_alloc(h, bcnt * 8);
+    let nodes: int = heap_alloc(h, c * _LRU_NODE_SZ);
+    if (bkts == 0 || nodes == 0) {
+        if (bkts != 0) { heap_free(h, bkts); }
+        if (nodes != 0) { heap_free(h, nodes); }
+        heap_free(h, lc);
+        return 0;
+    }
+    for (let i: int = 0; i < bcnt; i += 1) { store64(bkts + i * 8, -1); }
+    for (let i: int = 0; i < c; i += 1) {
+        let np: int = nodes + i * _LRU_NODE_SZ;
+        store64(np + 24, -1);
+        store64(np + 32, (i + 1 < c) ? (i + 1) : -1); // initial free chain at +32 when free
+        store64(np + 40, -1);
+        store64(np + 48, 0);
+    }
+    store64(lc + 0, h);
+    store64(lc + 8, c);
+    store64(lc + 16, 0);
+    store64(lc + 24, -1); // mru head
+    store64(lc + 32, -1); // lru tail
+    store64(lc + 40, 0);  // evictions
+    store64(lc + 48, bkts);
+    store64(lc + 56, nodes);
+    // Use bit-packed mask/free_head? Store bcnt in node? Add 8B or compute: store bmask in header!
+    // Upgrade lc header to 80B: +64 bmask, +72 free_head! (Safe: realloc lc below or allocate 80B cleanly)
+    heap_free(h, lc);
+    lc = heap_alloc(h, 80);
+    if (lc == 0) { heap_free(h, bkts); heap_free(h, nodes); return 0; }
+    store64(lc + 0, h); store64(lc + 8, c); store64(lc + 16, 0);
+    store64(lc + 24, -1); store64(lc + 32, -1); store64(lc + 40, 0);
+    store64(lc + 48, bkts); store64(lc + 56, nodes);
+    store64(lc + 64, bcnt - 1); store64(lc + 72, 0);
+    return lc;
+}
+
+fn lru_free(lc: int) {
+    if (lc == 0) { return; }
+    let h: int = load64(lc + 0);
+    heap_free(h, load64(lc + 48));
+    heap_free(h, load64(lc + 56));
+    heap_free(h, lc);
+}
+
+fn lru_len(lc: int) -> int       { return (lc == 0) ? 0 : load64(lc + 16); }
+fn lru_evictions(lc: int) -> int { return (lc == 0) ? 0 : load64(lc + 40); }
+
+inline fn _lru_hash_k(k: int, mask: int) -> int {
+    let x: int = (k ^ (k >>> 30)) * (-4658895280553007687);
+    return ((x ^ (x >>> 27)) & 0x7FFFFFFFFFFFFFFF) & mask;
+}
+
+fn _lru_unlink_list(lc: int, idx: int) {
+    let nodes: int = load64(lc + 56);
+    let np: int = nodes + idx * _LRU_NODE_SZ;
+    let prv: int = load64(np + 24);
+    let nxt: int = load64(np + 32);
+    if (prv >= 0) { store64(nodes + prv * _LRU_NODE_SZ + 32, nxt); }
+    else          { store64(lc + 24, nxt); }
+    if (nxt >= 0) { store64(nodes + nxt * _LRU_NODE_SZ + 24, prv); }
+    else          { store64(lc + 32, prv); }
+    store64(np + 24, -1); store64(np + 32, -1);
+}
+
+fn _lru_push_front(lc: int, idx: int) {
+    let nodes: int = load64(lc + 56);
+    let np: int = nodes + idx * _LRU_NODE_SZ;
+    let old_h: int = load64(lc + 24);
+    store64(np + 24, -1);
+    store64(np + 32, old_h);
+    if (old_h >= 0) { store64(nodes + old_h * _LRU_NODE_SZ + 24, idx); }
+    store64(lc + 24, idx);
+    if (load64(lc + 32) < 0) { store64(lc + 32, idx); }
+}
+
+fn _lru_find_idx(lc: int, key: int) -> int {
+    let bkts: int = load64(lc + 48);
+    let nodes: int = load64(lc + 56);
+    let mask: int = load64(lc + 64);
+    let idx: int = load64(bkts + _lru_hash_k(key, mask) * 8);
+    while (idx >= 0) {
+        let np: int = nodes + idx * _LRU_NODE_SZ;
+        if (load64(np + 48) != 0 && load64(np + 0) == key) { return idx; }
+        idx = load64(np + 40);
+    }
+    return -1;
+}
+
+fn _lru_hash_remove(lc: int, key: int, target_idx: int) {
+    let bkts: int = load64(lc + 48);
+    let nodes: int = load64(lc + 56);
+    let mask: int = load64(lc + 64);
+    let bk: int = _lru_hash_k(key, mask);
+    let cur: int = load64(bkts + bk * 8);
+    let prv: int = -1;
+    while (cur >= 0) {
+        let cp: int = nodes + cur * _LRU_NODE_SZ;
+        let nxt: int = load64(cp + 40);
+        if (cur == target_idx) {
+            if (prv >= 0) { store64(nodes + prv * _LRU_NODE_SZ + 40, nxt); }
+            else          { store64(bkts + bk * 8, nxt); }
+            store64(cp + 40, -1);
+            return;
+        }
+        prv = cur; cur = nxt;
+    }
+}
+
+fn _lru_evict_idx(lc: int, idx: int) {
+    let nodes: int = load64(lc + 56);
+    let np: int = nodes + idx * _LRU_NODE_SZ;
+    _lru_hash_remove(lc, load64(np + 0), idx);
+    _lru_unlink_list(lc, idx);
+    store64(np + 48, 0);
+    store64(np + 32, load64(lc + 72));
+    store64(lc + 72, idx);
+    store64(lc + 16, load64(lc + 16) - 1);
+}
+
+fn lru_del(lc: int, key: int) -> int {
+    if (lc == 0) { return 0; }
+    let idx: int = _lru_find_idx(lc, key);
+    if (idx < 0) { return 0; }
+    _lru_evict_idx(lc, idx);
+    return 1;
+}
+
+fn lru_get(lc: int, key: int, now_ms: int, out_val: int) -> int {
+    if (lc == 0) { return 0; }
+    let idx: int = _lru_find_idx(lc, key);
+    if (idx < 0) { return 0; }
+    let nodes: int = load64(lc + 56);
+    let np: int = nodes + idx * _LRU_NODE_SZ;
+    let exp: int = load64(np + 16);
+    if (exp >= 0 && now_ms >= exp) {
+        _lru_evict_idx(lc, idx);
+        return 0;
+    }
+    _lru_unlink_list(lc, idx);
+    _lru_push_front(lc, idx);
+    if (out_val != 0) { store64(out_val, load64(np + 8)); }
+    return 1;
+}
+
+fn lru_put(lc: int, key: int, val: int, ttl_ms: int, now_ms: int) -> int {
+    if (lc == 0) { return -1; }
+    let exp: int = (ttl_ms > 0) ? (now_ms + ttl_ms) : -1;
+    let nodes: int = load64(lc + 56);
+    let idx: int = _lru_find_idx(lc, key);
+    if (idx >= 0) {
+        let np: int = nodes + idx * _LRU_NODE_SZ;
+        store64(np + 8, val);
+        store64(np + 16, exp);
+        _lru_unlink_list(lc, idx);
+        _lru_push_front(lc, idx);
+        return 0;
+    }
+    let fidx: int = load64(lc + 72);
+    if (fidx < 0) {
+        let tail: int = load64(lc + 32);
+        if (tail < 0) { return -1; }
+        _lru_evict_idx(lc, tail);
+        store64(lc + 40, load64(lc + 40) + 1);
+        fidx = load64(lc + 72);
+    }
+    let np: int = nodes + fidx * _LRU_NODE_SZ;
+    store64(lc + 72, load64(np + 32));
+    store64(np + 0, key);
+    store64(np + 8, val);
+    store64(np + 16, exp);
+    store64(np + 48, 1);
+
+    let bkts: int = load64(lc + 48);
+    let mask: int = load64(lc + 64);
+    let bk: int = _lru_hash_k(key, mask);
+    store64(np + 40, load64(bkts + bk * 8));
+    store64(bkts + bk * 8, fidx);
+    _lru_push_front(lc, fidx);
+    store64(lc + 16, load64(lc + 16) + 1);
+    return 1;
+}
+
+fn lru_prune_expired(lc: int, now_ms: int) -> int {
+    if (lc == 0) { return 0; }
+    let nodes: int = load64(lc + 56);
+    let cur: int = load64(lc + 32);
+    let removed: int = 0;
+    while (cur >= 0) {
+        let np: int = nodes + cur * _LRU_NODE_SZ;
+        let prv: int = load64(np + 24);
+        let exp: int = load64(np + 16);
+        if (exp >= 0 && now_ms >= exp) {
+            _lru_evict_idx(lc, cur);
+            removed += 1;
+        }
+        cur = prv;
+    }
+    return removed;
+}
+
+// ============================================================================
+// 2. Bloom Filter (Kirsch-Mitzenmacher Double Hashing)
+// ============================================================================
+// +0 heap, +8 nbits, +16 k_hashes, +24 words_ptr
+
+fn bloom_new(h: int, nbits: int, k_hashes: int) -> int {
+    if (h == 0 || nbits < 64) { return 0; }
+    let nb: int = (nbits + 63) & (-64);
+    let k: int = (k_hashes < 1) ? 4 : ((k_hashes > 16) ? 16 : k_hashes);
+    let bf: int = heap_alloc(h, 32);
+    let words: int = heap_alloc(h, nb >>> 3);
+    if (bf == 0 || words == 0) {
+        if (bf != 0) { heap_free(h, bf); }
+        if (words != 0) { heap_free(h, words); }
+        return 0;
+    }
+    mem_fill(words, nb >>> 3, 0);
+    store64(bf + 0, h); store64(bf + 8, nb); store64(bf + 16, k); store64(bf + 24, words);
+    return bf;
+}
+
+fn bloom_free(bf: int) {
+    if (bf == 0) { return; }
+    let h: int = load64(bf + 0);
+    heap_free(h, load64(bf + 24));
+    heap_free(h, bf);
+}
+
+fn bloom_clear(bf: int) {
+    if (bf != 0) { mem_fill(load64(bf + 24), load64(bf + 8) >>> 3, 0); }
+}
+
+fn bloom_add(bf: int, key: int, klen: int) {
+    if (bf == 0 || key == 0 || klen < 0) { return; }
+    let nb: int = load64(bf + 8);
+    let k: int  = load64(bf + 16);
+    let words: int = load64(bf + 24);
+    let h1: int = _ca_hash64(key, klen, 0x9E3779B97F4A7C15) & 0x7FFFFFFFFFFFFFFF;
+    let h2: int = _ca_hash64(key, klen, 0x517CC1B727220A95) & 0x7FFFFFFFFFFFFFFF;
+    for (let i: int = 0; i < k; i += 1) {
+        let bit: int = ((h1 + i * h2) & 0x7FFFFFFFFFFFFFFF) % nb;
+        let wp: int = words + (bit >>> 6) * 8;
+        store64(wp, load64(wp) | (1 << (bit & 63)));
+    }
+}
+
+fn bloom_might_contain(bf: int, key: int, klen: int) -> int {
+    if (bf == 0 || key == 0 || klen < 0) { return 0; }
+    let nb: int = load64(bf + 8);
+    let k: int  = load64(bf + 16);
+    let words: int = load64(bf + 24);
+    let h1: int = _ca_hash64(key, klen, 0x9E3779B97F4A7C15) & 0x7FFFFFFFFFFFFFFF;
+    let h2: int = _ca_hash64(key, klen, 0x517CC1B727220A95) & 0x7FFFFFFFFFFFFFFF;
+    for (let i: int = 0; i < k; i += 1) {
+        let bit: int = ((h1 + i * h2) & 0x7FFFFFFFFFFFFFFF) % nb;
+        if (((load64(words + (bit >>> 6) * 8) >>> (bit & 63)) & 1) == 0) { return 0; }
+    }
+    return 1;
+}
+
+// ============================================================================
+// 3. Count-Min Sketch (Streaming Frequency Estimation)
+// ============================================================================
+
+fn cms_new(h: int, width: int, depth: int) -> int {
+    if (h == 0 || width < 8 || depth < 1 || depth > 16) { return 0; }
+    let c: int = heap_alloc(h, 32);
+    let tbl: int = heap_alloc(h, width * depth * 8);
+    if (c == 0 || tbl == 0) {
+        if (c != 0) { heap_free(h, c); }
+        if (tbl != 0) { heap_free(h, tbl); }
+        return 0;
+    }
+    mem_fill64(tbl, width * depth, 0);
+    store64(c + 0, h); store64(c + 8, width); store64(c + 16, depth); store64(c + 24, tbl);
+    return c;
+}
+
+fn cms_free(c: int) {
+    if (c == 0) { return; }
+    heap_free(load64(c + 0), load64(c + 24));
+    heap_free(load64(c + 0), c);
+}
+
+fn cms_add(c: int, key: int, klen: int, delta: int) {
+    if (c == 0 || key == 0 || klen < 0) { return; }
+    let w: int = load64(c + 8); let d: int = load64(c + 16); let tbl: int = load64(c + 24);
+    for (let r: int = 0; r < d; r += 1) {
+        let col: int = (_ca_hash64(key, klen, 0x9E3779B97F4A7C15 + r * 0x517CC1B7) & 0x7FFFFFFFFFFFFFFF) % w;
+        let p: int = tbl + (r * w + col) * 8;
+        store64(p, load64(p) + delta);
+    }
+}
+
+fn cms_estimate(c: int, key: int, klen: int) -> int {
+    if (c == 0 || key == 0 || klen < 0) { return 0; }
+    let w: int = load64(c + 8); let d: int = load64(c + 16); let tbl: int = load64(c + 24);
+    let best: int = 0x7FFFFFFFFFFFFFFF;
+    for (let r: int = 0; r < d; r += 1) {
+        let col: int = (_ca_hash64(key, klen, 0x9E3779B97F4A7C15 + r * 0x517CC1B7) & 0x7FFFFFFFFFFFFFFF) % w;
+        let v: int = load64(tbl + (r * w + col) * 8);
+        if (v < best) { best = v; }
+    }
+    return best;
+}
+
+// ============================================================================
+// 4. HyperLogLog (Streaming Distinct Cardinality Estimation)
+// ============================================================================
+// +0 heap, +8 p (4..14, m = 1<<p), +16 regs (u8[m])
+
+fn hll_new(h: int, precision_p: int) -> int {
+    let p: int = (precision_p < 4) ? 4 : ((precision_p > 14) ? 14 : precision_p);
+    let m: int = 1 << p;
+    let hl: int = heap_alloc(h, 24);
+    let regs: int = heap_alloc(h, m);
+    if (hl == 0 || regs == 0) {
+        if (hl != 0) { heap_free(h, hl); }
+        if (regs != 0) { heap_free(h, regs); }
+        return 0;
+    }
+    mem_fill(regs, m, 0);
+    store64(hl + 0, h); store64(hl + 8, p); store64(hl + 16, regs);
+    return hl;
+}
+
+fn hll_free(hl: int) {
+    if (hl == 0) { return; }
+    heap_free(load64(hl + 0), load64(hl + 16));
+    heap_free(load64(hl + 0), hl);
+}
+
+fn hll_add(hl: int, key: int, klen: int) {
+    if (hl == 0 || key == 0 || klen < 0) { return; }
+    let p: int = load64(hl + 8);
+    let regs: int = load64(hl + 16);
+    let hv: int = _ca_hash64(key, klen, 0x243F6A8885A308D3);
+    let idx: int = hv >>> (64 - p);
+    let rem: int = (hv << p) | (1 << (p - 1));
+    // Leading zeros + 1 of rem
+    let lz: int = 1;
+    let bit: int = 1 << 63;
+    while (lz <= 64 - p && (rem & bit) == 0) {
+        lz += 1;
+        bit = bit >>> 1;
+    }
+    if (lz > (load8(regs + idx) & 255)) { store8(regs + idx, lz); }
+}
+
+fn hll_count(hl: int) -> float {
+    if (hl == 0) { return 0.0; }
+    let p: int = load64(hl + 8);
+    let m: int = 1 << p;
+    let regs: int = load64(hl + 16);
+    let mf: float = to_float(m);
+    let alpha: float = (m == 16) ? 0.673 : ((m == 32) ? 0.697 : ((m == 64) ? 0.709 : (0.7213 / (1.0 + 1.079 / mf))));
+    let sum: float = 0.0;
+    let zeros: int = 0;
+    for (let i: int = 0; i < m; i += 1) {
+        let r: int = load8(regs + i) & 255;
+        if (r == 0) { zeros += 1; }
+        let p2: float = 1.0;
+        for (let k: int = 0; k < r; k += 1) { p2 *= 0.5; }
+        sum += p2;
+    }
+    let est: float = alpha * mf * mf / sum;
+    if (est <= 2.5 * mf && zeros > 0) {
+        return mf * log(mf / to_float(zeros));
+    }
+    return est;
+}
+
+// ============================================================================
+// 5. Consistent Hash Ring (Virtual Nodes + Binary Search)
+// ============================================================================
+// Entry (16B): +0 hash, +8 node_id
+// Header (32B): +0 heap, +8 count, +16 cap, +24 entries
+
+fn chring_new(h: int, max_vnodes: int) -> int {
+    if (h == 0 || max_vnodes <= 0) { return 0; }
+    let ch: int = heap_alloc(h, 32);
+    let ent: int = heap_alloc(h, max_vnodes * 16);
+    if (ch == 0 || ent == 0) {
+        if (ch != 0) { heap_free(h, ch); }
+        if (ent != 0) { heap_free(h, ent); }
+        return 0;
+    }
+    store64(ch + 0, h); store64(ch + 8, 0); store64(ch + 16, max_vnodes); store64(ch + 24, ent);
+    return ch;
+}
+
+fn chring_free(ch: int) {
+    if (ch == 0) { return; }
+    heap_free(load64(ch + 0), load64(ch + 24));
+    heap_free(load64(ch + 0), ch);
+}
+
+fn chring_add_node(ch: int, node_id: int, vnodes: int) -> int {
+    if (ch == 0 || vnodes <= 0) { return -1; }
+    let cnt: int = load64(ch + 8);
+    let cap: int = load64(ch + 16);
+    let ent: int = load64(ch + 24);
+    if (cnt + vnodes > cap) { return -1; }
+    let key_b: int[2];
+    key_b[0] = node_id;
+    for (let v: int = 0; v < vnodes; v += 1) {
+        key_b[1] = v;
+        let hv: int = _ca_hash64(key_b, 16, 0x517CC1B727220A95) & 0x7FFFFFFFFFFFFFFF;
+        let pos: int = cnt;
+        while (pos > 0 && load64(ent + (pos - 1) * 16) > hv) {
+            store64(ent + pos * 16 + 0, load64(ent + (pos - 1) * 16 + 0));
+            store64(ent + pos * 16 + 8, load64(ent + (pos - 1) * 16 + 8));
+            pos -= 1;
+        }
+        store64(ent + pos * 16 + 0, hv);
+        store64(ent + pos * 16 + 8, node_id);
+        cnt += 1;
+    }
+    store64(ch + 8, cnt);
+    return 0;
+}
+
+fn chring_remove_node(ch: int, node_id: int) -> int {
+    if (ch == 0) { return -1; }
+    let cnt: int = load64(ch + 8);
+    let ent: int = load64(ch + 24);
+    let dst: int = 0;
+    for (let i: int = 0; i < cnt; i += 1) {
+        if (load64(ent + i * 16 + 8) != node_id) {
+            store64(ent + dst * 16 + 0, load64(ent + i * 16 + 0));
+            store64(ent + dst * 16 + 8, load64(ent + i * 16 + 8));
+            dst += 1;
+        }
+    }
+    store64(ch + 8, dst);
+    return cnt - dst;
+}
+
+fn chring_lookup(ch: int, key: int, klen: int) -> int {
+    if (ch == 0 || key == 0 || klen < 0) { return -1; }
+    let cnt: int = load64(ch + 8);
+    if (cnt <= 0) { return -1; }
+    let ent: int = load64(ch + 24);
+    let hv: int = _ca_hash64(key, klen, 0x9E3779B97F4A7C15) & 0x7FFFFFFFFFFFFFFF;
+    let lo: int = 0; let hi: int = cnt;
+    while (lo < hi) {
+        let mid: int = lo + ((hi - lo) >>> 1);
+        if (load64(ent + mid * 16) < hv) { lo = mid + 1; }
+        else { hi = mid; }
+    }
+    let pick: int = (lo < cnt) ? lo : 0;
+    return load64(ent + pick * 16 + 8);
+}

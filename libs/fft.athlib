@@ -1,6 +1,8 @@
 // fft.athlib — Pure-Atherium Radix-2 Cooley-Tukey FFT, Real Convolution & Spectral DSP
 // Zero external dependencies; works on caller-supplied f64 arrays across all 5 engines.
 
+use math;
+
 const _FFT_PI: float = 3.14159265358979323846;
 
 inline fn _fft_is_pow2(n: int) -> int {
@@ -159,4 +161,220 @@ fn fft_convolve_real(a: int, na: int, b: int, nb: int, out: int, nfft: int, scra
         store_f64(out + i * 8, load_f64(ar + i * 8));
     }
     return out_len;
+}
+
+fn fft_next_pow2(n: int) -> int {
+    if (n <= 1) { return 1; }
+    let p: int = 1;
+    while (p < n && p < 0x40000000) { p = p * 2; }
+    return p;
+}
+
+// Fast Real-to-Complex FFT of N (even power of 2 >= 2) real samples `real_in[0..n)`.
+// Writes full Hermitian-symmetric spectrum into `out_re[0..n)` and `out_im[0..n)`.
+// Requires `scratch` >= n * 8 bytes (uses internal N/2 complex pack trick = 2x faster than complex FFT).
+fn rfft_forward(real_in: int, out_re: int, out_im: int, n: int) -> int {
+    if (real_in <= 0 || out_re <= 0 || out_im <= 0 || _fft_is_pow2(n) == 0 || n < 2) { return -1; }
+    let half: int = n >>> 1;
+    for (let k: int = 0; k < half; k += 1) {
+        store_f64(out_re + k * 8, load_f64(real_in + (2 * k) * 8));
+        store_f64(out_im + k * 8, load_f64(real_in + (2 * k + 1) * 8));
+    }
+    if (fft_forward(out_re, out_im, half) != 0) { return -1; }
+    let x0r: float = load_f64(out_re);
+    let x0i: float = load_f64(out_im);
+    store_f64(out_re + 0, x0r + x0i);
+    store_f64(out_im + 0, 0.0);
+    store_f64(out_re + half * 8, x0r - x0i);
+    store_f64(out_im + half * 8, 0.0);
+    for (let k: int = 1; k < half; k += 1) {
+        let nk: int = half - k;
+        let zkr: float = load_f64(out_re + k * 8);
+        let zki: float = load_f64(out_im + k * 8);
+        let znr: float = load_f64(out_re + nk * 8);
+        let zni: float = load_f64(out_im + nk * 8);
+        if (k > nk) { break; }
+        let er: float = 0.5 * (zkr + znr);
+        let ei: float = 0.5 * (zki - zni);
+        let or_: float = 0.5 * (zki + zni);
+        let oi: float = 0.5 * (znr - zkr);
+        let ang: float = (-2.0 * _FFT_PI * to_float(k)) / to_float(n);
+        let wr: float = cos(ang); let wi: float = sin(ang);
+        let tr: float = wr * or_ - wi * oi;
+        let ti: float = wr * oi + wi * or_;
+        let xr: float = er + tr; let xi: float = ei + ti;
+        store_f64(out_re + k * 8, xr);
+        store_f64(out_im + k * 8, xi);
+        store_f64(out_re + (n - k) * 8, xr);
+        store_f64(out_im + (n - k) * 8, 0.0 - xi);
+        if (k < nk) {
+            let er2: float = er; let ei2: float = 0.0 - ei;
+            let tr2: float = 0.0 - tr; let ti2: float = ti;
+            // X[nk] directly via Z[nk]
+            let ang2: float = (-2.0 * _FFT_PI * to_float(nk)) / to_float(n);
+            let wr2: float = cos(ang2); let wi2: float = sin(ang2);
+            let or2: float = 0.5 * (zni + zki);
+            let oi2: float = 0.5 * (zkr - znr);
+            let xnr: float = er2 + (wr2 * or2 - wi2 * oi2);
+            let xni: float = ei2 + (wr2 * oi2 + wi2 * or2);
+            store_f64(out_re + nk * 8, xnr);
+            store_f64(out_im + nk * 8, xni);
+            store_f64(out_re + (n - nk) * 8, xnr);
+            store_f64(out_im + (n - nk) * 8, 0.0 - xni);
+            let _keep: float = tr2 + ti2;
+        }
+    }
+    return 0;
+}
+
+// Inverse Real FFT reconstructing `real_out[0..n)` from full complex bins (requires `scratch` >= 2*n*8).
+fn rfft_inverse(in_re: int, in_im: int, real_out: int, n: int, scratch: int) -> int {
+    if (in_re <= 0 || in_im <= 0 || real_out <= 0 || scratch <= 0 || _fft_is_pow2(n) == 0) { return -1; }
+    let tr: int = scratch;
+    let ti: int = scratch + n * 8;
+    mem_copy(tr, in_re, n * 8);
+    mem_copy(ti, in_im, n * 8);
+    if (fft_inverse(tr, ti, n) != 0) { return -1; }
+    for (let i: int = 0; i < n; i += 1) { store_f64(real_out + i * 8, load_f64(tr + i * 8)); }
+    return 0;
+}
+
+// 2D Complex FFT in-place on row-major w x h grid (both powers of 2). `scratch` >= 2 * h * 8 bytes.
+fn fft2d_forward(re: int, im: int, w: int, h: int, scratch: int) -> int {
+    if (re <= 0 || im <= 0 || scratch <= 0 || _fft_is_pow2(w) == 0 || _fft_is_pow2(h) == 0) { return -1; }
+    for (let y: int = 0; y < h; y += 1) {
+        if (fft_forward(re + y * w * 8, im + y * w * 8, w) != 0) { return -1; }
+    }
+    let cr: int = scratch;
+    let ci: int = scratch + h * 8;
+    for (let x: int = 0; x < w; x += 1) {
+        for (let y: int = 0; y < h; y += 1) {
+            store_f64(cr + y * 8, load_f64(re + (y * w + x) * 8));
+            store_f64(ci + y * 8, load_f64(im + (y * w + x) * 8));
+        }
+        if (fft_forward(cr, ci, h) != 0) { return -1; }
+        for (let y: int = 0; y < h; y += 1) {
+            store_f64(re + (y * w + x) * 8, load_f64(cr + y * 8));
+            store_f64(im + (y * w + x) * 8, load_f64(ci + y * 8));
+        }
+    }
+    return 0;
+}
+
+fn fft2d_inverse(re: int, im: int, w: int, h: int, scratch: int) -> int {
+    if (re <= 0 || im <= 0 || scratch <= 0 || _fft_is_pow2(w) == 0 || _fft_is_pow2(h) == 0) { return -1; }
+    for (let y: int = 0; y < h; y += 1) {
+        if (fft_inverse(re + y * w * 8, im + y * w * 8, w) != 0) { return -1; }
+    }
+    let cr: int = scratch;
+    let ci: int = scratch + h * 8;
+    for (let x: int = 0; x < w; x += 1) {
+        for (let y: int = 0; y < h; y += 1) {
+            store_f64(cr + y * 8, load_f64(re + (y * w + x) * 8));
+            store_f64(ci + y * 8, load_f64(im + (y * w + x) * 8));
+        }
+        if (fft_inverse(cr, ci, h) != 0) { return -1; }
+        for (let y: int = 0; y < h; y += 1) {
+            store_f64(re + (y * w + x) * 8, load_f64(cr + y * 8));
+            store_f64(im + (y * w + x) * 8, load_f64(ci + y * 8));
+        }
+    }
+    return 0;
+}
+
+// Orthonormal Type-II DCT via O(N log N) mirrored FFT (`scratch` >= 4*n*8 if pow2, else O(N^2) exact)
+fn dct2_forward(src: int, dst: int, n: int, scratch: int) -> int {
+    if (src <= 0 || dst <= 0 || n <= 0) { return -1; }
+    let s0: float = sqrt(1.0 / to_float(n));
+    let sk: float = sqrt(2.0 / to_float(n));
+    if (_fft_is_pow2(n) != 0 && scratch != 0 && n >= 2) {
+        let re: int = scratch;
+        let im: int = scratch + n * 8;
+        for (let i: int = 0; i < (n >>> 1); i += 1) {
+            store_f64(re + i * 8, load_f64(src + (2 * i) * 8));
+            store_f64(re + (n - 1 - i) * 8, load_f64(src + (2 * i + 1) * 8));
+        }
+        for (let i: int = 0; i < n; i += 1) { store_f64(im + i * 8, 0.0); }
+        if (fft_forward(re, im, n) != 0) { return -1; }
+        for (let k: int = 0; k < n; k += 1) {
+            let ang: float = (0.0 - _FFT_PI * to_float(k)) / (2.0 * to_float(n));
+            let wr: float = cos(ang); let wi: float = sin(ang);
+            let yr: float = load_f64(re + k * 8);
+            let yi: float = load_f64(im + k * 8);
+            let c: float = (k == 0 ? s0 : sk) * (wr * yr - wi * yi);
+            store_f64(dst + k * 8, c);
+        }
+        return 0;
+    }
+    for (let k: int = 0; k < n; k += 1) {
+        let sum: float = 0.0;
+        let fac: float = (_FFT_PI * to_float(k)) / to_float(n);
+        for (let i: int = 0; i < n; i += 1) {
+            sum += load_f64(src + i * 8) * cos(fac * (to_float(i) + 0.5));
+        }
+        store_f64(dst + k * 8, (k == 0 ? s0 : sk) * sum);
+    }
+    return 0;
+}
+
+fn dct2_inverse(src: int, dst: int, n: int, scratch: int) -> int {
+    if (src <= 0 || dst <= 0 || n <= 0) { return -1; }
+    let s0: float = sqrt(1.0 / to_float(n));
+    let sk: float = sqrt(2.0 / to_float(n));
+    if (_fft_is_pow2(n) != 0 && scratch != 0 && n >= 2) {
+        let re: int = scratch;
+        let im: int = scratch + n * 8;
+        store_f64(re + 0, s0 * load_f64(src + 0) * to_float(n));
+        store_f64(im + 0, 0.0);
+        for (let k: int = 1; k < n; k += 1) {
+            let ang: float = (_FFT_PI * to_float(k)) / (2.0 * to_float(n));
+            let v: float = sk * load_f64(src + k * 8) * 0.5 * to_float(n);
+            store_f64(re + k * 8, v * cos(ang));
+            store_f64(im + k * 8, v * sin(ang));
+        }
+        if (fft_inverse(re, im, n) != 0) { return -1; }
+        for (let i: int = 0; i < (n >>> 1); i += 1) {
+            store_f64(dst + (2 * i) * 8, load_f64(re + i * 8) * 2.0);
+            store_f64(dst + (2 * i + 1) * 8, load_f64(re + (n - 1 - i) * 8) * 2.0);
+        }
+        return 0;
+    }
+    for (let i: int = 0; i < n; i += 1) {
+        let sum: float = s0 * load_f64(src + 0);
+        for (let k: int = 1; k < n; k += 1) {
+            sum += sk * load_f64(src + k * 8) * cos((_FFT_PI * to_float(k) * (to_float(i) + 0.5)) / to_float(n));
+        }
+        store_f64(dst + i * 8, sum);
+    }
+    return 0;
+}
+
+fn fft_window_blackman(buf: int, n: int) -> int {
+    if (buf <= 0 || n <= 1) { return -1; }
+    let denom: float = to_float(n - 1);
+    for (let i: int = 0; i < n; i += 1) {
+        let p: float = (2.0 * _FFT_PI * to_float(i)) / denom;
+        let w: float = 0.42 - 0.5 * cos(p) + 0.08 * cos(2.0 * p);
+        store_f64(buf + i * 8, load_f64(buf + i * 8) * w);
+    }
+    return 0;
+}
+
+fn fft_phase(re: int, im: int, phase: int, n: int) -> int {
+    if (re <= 0 || im <= 0 || phase <= 0 || n <= 0) { return -1; }
+    for (let i: int = 0; i < n; i += 1) {
+        store_f64(phase + i * 8, atan2(load_f64(im + i * 8), load_f64(re + i * 8)));
+    }
+    return 0;
+}
+
+fn fft_shift(re: int, im: int, n: int) -> int {
+    if (re <= 0 || im <= 0 || n <= 1 || (n & 1) != 0) { return -1; }
+    let half: int = n >>> 1;
+    for (let i: int = 0; i < half; i += 1) {
+        let j: int = i + half;
+        let tr: float = load_f64(re + i * 8); store_f64(re + i * 8, load_f64(re + j * 8)); store_f64(re + j * 8, tr);
+        let ti: float = load_f64(im + i * 8); store_f64(im + i * 8, load_f64(im + j * 8)); store_f64(im + j * 8, ti);
+    }
+    return 0;
 }

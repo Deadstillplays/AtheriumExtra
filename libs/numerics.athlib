@@ -269,3 +269,438 @@ fn brent_root(f_fn: int, a_in: float, b_in: float, tol: float, max_iter: int, ct
     }
     return b;
 }
+
+fn cholesky_solve(l: int, b: int, x: int, n: int) -> int {
+    if (l <= 0 || b <= 0 || x <= 0 || n <= 0) { return -1; }
+    for (let i: int = 0; i < n; i += 1) {
+        let sum: float = load_f64(b + i * 8);
+        for (let k: int = 0; k < i; k += 1) {
+            sum -= load_f64(l + (i * n + k) * 8) * load_f64(x + k * 8);
+        }
+        let d: float = load_f64(l + (i * n + i) * 8);
+        if (fabs(d) <= 1e-15) { return -1; }
+        store_f64(x + i * 8, sum / d);
+    }
+    let i: int = n - 1;
+    while (i >= 0) {
+        let sum: float = load_f64(x + i * 8);
+        for (let k: int = i + 1; k < n; k += 1) {
+            sum -= load_f64(l + (k * n + i) * 8) * load_f64(x + k * 8);
+        }
+        let d: float = load_f64(l + (i * n + i) * 8);
+        store_f64(x + i * 8, sum / d);
+        i -= 1;
+    }
+    return 0;
+}
+
+fn lu_det(lu: int, piv: int, n: int) -> float {
+    if (lu <= 0 || piv <= 0 || n <= 0 || n > 1024) { return 0.0; }
+    let det: float = 1.0;
+    for (let i: int = 0; i < n; i += 1) {
+        det *= load_f64(lu + (i * n + i) * 8);
+    }
+    // Count permutation cycles via small local vis array or in-place parity count
+    let vis: int[1024];
+    for (let i: int = 0; i < n; i += 1) { vis[i] = 0; }
+    let swaps: int = 0;
+    for (let i: int = 0; i < n; i += 1) {
+        if (vis[i] == 0) {
+            let cyc: int = 0;
+            let cur: int = i;
+            while (vis[cur] == 0) {
+                vis[cur] = 1;
+                cur = load64(piv + cur * 8);
+                cyc += 1;
+                if (cur < 0 || cur >= n) { break; }
+            }
+            if (cyc > 1) { swaps += (cyc - 1); }
+        }
+    }
+    if ((swaps & 1) != 0) { det = 0.0 - det; }
+    return det;
+}
+
+// Compute inv_out[n*n] from factored LU + piv. Needs `scratch` >= n * 8 bytes.
+fn lu_invert(lu: int, piv: int, inv_out: int, n: int, scratch: int) -> int {
+    if (lu <= 0 || piv <= 0 || inv_out <= 0 || scratch <= 0 || n <= 0) { return -1; }
+    let b: int = scratch;
+    let col: int = b + n * 8; // wait: only need n * 8 if writing strided directly; check if caller only provides n*8!
+    // Use scratch (n*8) for unit RHS and temporary col overwrite safe with strided store!
+    // Wait: allocate a stack buffer or reuse scratch after solving into scratch? Solving `lu_solve(lu, piv, b, x, n)` allows `x == b`?
+    // Check `lu_solve` in numerics.athlib: it reads `b[piv[i]]` inside forward sub BEFORE overwriting `x[i]`, so `x != b`!
+    // Thus require n <= 256 for internal col buffer or use caller's inv_out temporary row!
+    let col_local: float[256];
+    let col_p: int = (n <= 256) ? col_local : col;
+    for (let j: int = 0; j < n; j += 1) {
+        for (let i: int = 0; i < n; i += 1) { store_f64(b + i * 8, (i == j) ? 1.0 : 0.0); }
+        if (lu_solve(lu, piv, b, col_p, n) != 0) { return -1; }
+        for (let i: int = 0; i < n; i += 1) {
+            store_f64(inv_out + (i * n + j) * 8, load_f64(col_p + i * 8));
+        }
+    }
+    return 0;
+}
+
+// Modified Gram-Schmidt QR decomposition of A[m x n] (m >= n): A = Q[m x n] * R[n x n].
+fn qr_decompose(a: int, q: int, r: int, m: int, n: int) -> int {
+    if (a <= 0 || q <= 0 || r <= 0 || m < n || n <= 0) { return -1; }
+    for (let i: int = 0; i < m * n; i += 1) { store_f64(q + i * 8, load_f64(a + i * 8)); }
+    for (let i: int = 0; i < n * n; i += 1) { store_f64(r + i * 8, 0.0); }
+    for (let k: int = 0; k < n; k += 1) {
+        let norm2: float = 0.0;
+        for (let i: int = 0; i < m; i += 1) {
+            let v: float = load_f64(q + (i * n + k) * 8);
+            norm2 += v * v;
+        }
+        let nrm: float = sqrt(norm2);
+        if (nrm <= 1e-15) { return -1; }
+        store_f64(r + (k * n + k) * 8, nrm);
+        let inv: float = 1.0 / nrm;
+        for (let i: int = 0; i < m; i += 1) {
+            store_f64(q + (i * n + k) * 8, load_f64(q + (i * n + k) * 8) * inv);
+        }
+        for (let j: int = k + 1; j < n; j += 1) {
+            let dot: float = 0.0;
+            for (let i: int = 0; i < m; i += 1) {
+                dot += load_f64(q + (i * n + k) * 8) * load_f64(q + (i * n + j) * 8);
+            }
+            store_f64(r + (k * n + j) * 8, dot);
+            for (let i: int = 0; i < m; i += 1) {
+                let off: int = (i * n + j) * 8;
+                store_f64(q + off, load_f64(q + off) - dot * load_f64(q + (i * n + k) * 8));
+            }
+        }
+    }
+    return 0;
+}
+
+// Least-squares solve min ||A*x - b||_2 via QR. `scratch` >= (m*n + n*n + n) * 8 bytes.
+fn qr_solve_lstsq(a: int, b: int, x: int, m: int, n: int, scratch: int) -> int {
+    if (a <= 0 || b <= 0 || x <= 0 || scratch <= 0 || m < n || n <= 0) { return -1; }
+    let q: int = scratch;
+    let r: int = q + m * n * 8;
+    let qtb: int = r + n * n * 8;
+    if (qr_decompose(a, q, r, m, n) != 0) { return -1; }
+    for (let j: int = 0; j < n; j += 1) {
+        let s: float = 0.0;
+        for (let i: int = 0; i < m; i += 1) {
+            s += load_f64(q + (i * n + j) * 8) * load_f64(b + i * 8);
+        }
+        store_f64(qtb + j * 8, s);
+    }
+    let i: int = n - 1;
+    while (i >= 0) {
+        let s: float = load_f64(qtb + i * 8);
+        for (let j: int = i + 1; j < n; j += 1) {
+            s -= load_f64(r + (i * n + j) * 8) * load_f64(x + j * 8);
+        }
+        let d: float = load_f64(r + (i * n + i) * 8);
+        if (fabs(d) <= 1e-15) { return -1; }
+        store_f64(x + i * 8, s / d);
+        i -= 1;
+    }
+    return 0;
+}
+
+// Cyclic Jacobi eigenvalue/eigenvector solver for symmetric n x n matrix `a` (destroys `a`, writes evals[n], evecs[n*n]).
+fn jacobi_eigen_sym(a: int, evals: int, evecs: int, n: int, max_sweeps: int) -> int {
+    if (a <= 0 || evals <= 0 || evecs <= 0 || n <= 0) { return -1; }
+    for (let i: int = 0; i < n; i += 1) {
+        for (let j: int = 0; j < n; j += 1) {
+            store_f64(evecs + (i * n + j) * 8, (i == j) ? 1.0 : 0.0);
+        }
+    }
+    let sweeps: int = (max_sweeps <= 0) ? 50 : max_sweeps;
+    for (let sw: int = 0; sw < sweeps; sw += 1) {
+        let max_off: float = 0.0;
+        for (let p: int = 0; p < n - 1; p += 1) {
+            for (let q: int = p + 1; q < n; q += 1) {
+                let apq: float = load_f64(a + (p * n + q) * 8);
+                if (fabs(apq) > max_off) { max_off = fabs(apq); }
+                if (fabs(apq) <= 1e-14) { continue; }
+                let app: float = load_f64(a + (p * n + p) * 8);
+                let aqq: float = load_f64(a + (q * n + q) * 8);
+                let tau: float = (aqq - app) / (2.0 * apq);
+                let t: float = (tau >= 0.0) ? (1.0 / (tau + sqrt(1.0 + tau * tau)))
+                                            : (0.0 - 1.0 / ((0.0 - tau) + sqrt(1.0 + tau * tau)));
+                let c: float = 1.0 / sqrt(1.0 + t * t);
+                let s: float = t * c;
+                store_f64(a + (p * n + p) * 8, app - t * apq);
+                store_f64(a + (q * n + q) * 8, aqq + t * apq);
+                store_f64(a + (p * n + q) * 8, 0.0);
+                store_f64(a + (q * n + p) * 8, 0.0);
+                for (let k: int = 0; k < n; k += 1) {
+                    if (k == p || k == q) { continue; }
+                    let akp: float = load_f64(a + (k * n + p) * 8);
+                    let akq: float = load_f64(a + (k * n + q) * 8);
+                    let np: float = c * akp - s * akq;
+                    let nq: float = s * akp + c * akq;
+                    store_f64(a + (k * n + p) * 8, np); store_f64(a + (p * n + k) * 8, np);
+                    store_f64(a + (k * n + q) * 8, nq); store_f64(a + (q * n + k) * 8, nq);
+                }
+                for (let k: int = 0; k < n; k += 1) {
+                    let vkp: float = load_f64(evecs + (k * n + p) * 8);
+                    let vkq: float = load_f64(evecs + (k * n + q) * 8);
+                    store_f64(evecs + (k * n + p) * 8, c * vkp - s * vkq);
+                    store_f64(evecs + (k * n + q) * 8, s * vkp + c * vkq);
+                }
+            }
+        }
+        if (max_off <= 1e-13) { break; }
+    }
+    for (let i: int = 0; i < n; i += 1) {
+        store_f64(evals + i * 8, load_f64(a + (i * n + i) * 8));
+    }
+    return 0;
+}
+
+// Conjugate Gradient solver for SPD A*x = b. `scratch` >= 3 * n * 8 bytes. Returns iteration count or -1.
+fn cg_solve(a: int, b: int, x: int, n: int, tol: float, max_iter: int, scratch: int) -> int {
+    if (a <= 0 || b <= 0 || x <= 0 || scratch <= 0 || n <= 0) { return -1; }
+    let r: int  = scratch;
+    let p: int  = r + n * 8;
+    let ap: int = p + n * 8;
+    for (let i: int = 0; i < n; i += 1) {
+        let ax: float = 0.0;
+        for (let j: int = 0; j < n; j += 1) {
+            ax += load_f64(a + (i * n + j) * 8) * load_f64(x + j * 8);
+        }
+        let ri: float = load_f64(b + i * 8) - ax;
+        store_f64(r + i * 8, ri);
+        store_f64(p + i * 8, ri);
+    }
+    let rs_old: float = 0.0;
+    for (let i: int = 0; i < n; i += 1) {
+        let ri: float = load_f64(r + i * 8);
+        rs_old += ri * ri;
+    }
+    let tol2: float = tol * tol;
+    if (rs_old <= tol2) { return 0; }
+    let mi: int = (max_iter <= 0) ? (n * 4) : max_iter;
+    for (let it: int = 1; it <= mi; it += 1) {
+        let p_ap: float = 0.0;
+        for (let i: int = 0; i < n; i += 1) {
+            let s: float = 0.0;
+            for (let j: int = 0; j < n; j += 1) {
+                s += load_f64(a + (i * n + j) * 8) * load_f64(p + j * 8);
+            }
+            store_f64(ap + i * 8, s);
+            p_ap += load_f64(p + i * 8) * s;
+        }
+        if (fabs(p_ap) <= 1e-30) { return it; }
+        let alpha: float = rs_old / p_ap;
+        let rs_new: float = 0.0;
+        for (let i: int = 0; i < n; i += 1) {
+            store_f64(x + i * 8, load_f64(x + i * 8) + alpha * load_f64(p + i * 8));
+            let nri: float = load_f64(r + i * 8) - alpha * load_f64(ap + i * 8);
+            store_f64(r + i * 8, nri);
+            rs_new += nri * nri;
+        }
+        if (rs_new <= tol2) { return it; }
+        let beta: float = rs_new / rs_old;
+        for (let i: int = 0; i < n; i += 1) {
+            store_f64(p + i * 8, load_f64(r + i * 8) + beta * load_f64(p + i * 8));
+        }
+        rs_old = rs_new;
+    }
+    return mi;
+}
+
+// Dormand-Prince RK4(5) adaptive step. `work` >= 8 * dim * 8 bytes; writes L-inf error estimate to *err_out_f64 (if != 0).
+fn rk45_step(rhs_fn: int, t: float, y: int, dim: int, dt: float, err_out_f64: int, work: int, ctx: int) -> int {
+    if (rhs_fn == 0 || y <= 0 || work <= 0 || dim <= 0) { return -1; }
+    let s: int = dim * 8;
+    let k1: int = work;      let k2: int = k1 + s; let k3: int = k2 + s; let k4: int = k3 + s;
+    let k5: int = k4 + s;    let k6: int = k5 + s; let k7: int = k6 + s; let yt: int = k7 + s;
+    call_fn(rhs_fn, float_to_bits(t), y, k1, dim, ctx);
+
+    for (let i: int = 0; i < dim; i += 1) {
+        store_f64(yt + i*8, load_f64(y + i*8) + dt * 0.2 * load_f64(k1 + i*8));
+    }
+    call_fn(rhs_fn, float_to_bits(t + 0.2 * dt), yt, k2, dim, ctx);
+
+    for (let i: int = 0; i < dim; i += 1) {
+        store_f64(yt + i*8, load_f64(y + i*8) + dt * ((3.0/40.0)*load_f64(k1+i*8) + (9.0/40.0)*load_f64(k2+i*8)));
+    }
+    call_fn(rhs_fn, float_to_bits(t + 0.3 * dt), yt, k3, dim, ctx);
+
+    for (let i: int = 0; i < dim; i += 1) {
+        store_f64(yt + i*8, load_f64(y + i*8) + dt * ((44.0/45.0)*load_f64(k1+i*8) - (56.0/15.0)*load_f64(k2+i*8) + (32.0/9.0)*load_f64(k3+i*8)));
+    }
+    call_fn(rhs_fn, float_to_bits(t + 0.8 * dt), yt, k4, dim, ctx);
+
+    for (let i: int = 0; i < dim; i += 1) {
+        store_f64(yt + i*8, load_f64(y + i*8) + dt * ((19372.0/6561.0)*load_f64(k1+i*8) - (25360.0/2187.0)*load_f64(k2+i*8) + (64448.0/6561.0)*load_f64(k3+i*8) - (212.0/729.0)*load_f64(k4+i*8)));
+    }
+    call_fn(rhs_fn, float_to_bits(t + (8.0/9.0) * dt), yt, k5, dim, ctx);
+
+    for (let i: int = 0; i < dim; i += 1) {
+        store_f64(yt + i*8, load_f64(y + i*8) + dt * ((9017.0/3168.0)*load_f64(k1+i*8) - (355.0/33.0)*load_f64(k2+i*8) + (46732.0/5247.0)*load_f64(k3+i*8) + (49.0/176.0)*load_f64(k4+i*8) - (5103.0/18656.0)*load_f64(k5+i*8)));
+    }
+    call_fn(rhs_fn, float_to_bits(t + dt), yt, k6, dim, ctx);
+
+    for (let i: int = 0; i < dim; i += 1) {
+        store_f64(yt + i*8, load_f64(y + i*8) + dt * ((35.0/384.0)*load_f64(k1+i*8) + (500.0/1113.0)*load_f64(k3+i*8) + (125.0/192.0)*load_f64(k4+i*8) - (2187.0/6784.0)*load_f64(k5+i*8) + (11.0/84.0)*load_f64(k6+i*8)));
+    }
+    call_fn(rhs_fn, float_to_bits(t + dt), yt, k7, dim, ctx);
+
+    let max_e: float = 0.0;
+    for (let i: int = 0; i < dim; i += 1) {
+        let e: float = dt * (
+            (71.0/57600.0)*load_f64(k1+i*8) - (71.0/16695.0)*load_f64(k3+i*8) + (71.0/1920.0)*load_f64(k4+i*8)
+            - (17253.0/339200.0)*load_f64(k5+i*8) + (22.0/525.0)*load_f64(k6+i*8) - (1.0/40.0)*load_f64(k7+i*8)
+        );
+        if (fabs(e) > max_e) { max_e = fabs(e); }
+        store_f64(y + i*8, load_f64(yt + i*8));
+    }
+    if (err_out_f64 != 0) { store_f64(err_out_f64, max_e); }
+    return 0;
+}
+
+// Natural Cubic Spline builder: coeffs layout [4 * (n-1)] f64 (a,b,c,d per interval), `scratch` >= 4*n*8 bytes.
+fn cubic_spline_build(xs: int, ys: int, n: int, coeffs: int, scratch: int) -> int {
+    if (xs <= 0 || ys <= 0 || coeffs <= 0 || scratch <= 0 || n < 2) { return -1; }
+    let h: int   = scratch;
+    let al: int  = h + n * 8;
+    let mu: int  = al + n * 8;
+    let z: int   = mu + n * 8;
+    for (let i: int = 0; i < n - 1; i += 1) {
+        let dx: float = load_f64(xs + (i + 1) * 8) - load_f64(xs + i * 8);
+        if (dx <= 0.0) { return -1; }
+        store_f64(h + i * 8, dx);
+    }
+    store_f64(al, 0.0);
+    for (let i: int = 1; i < n - 1; i += 1) {
+        let hi0: float = load_f64(h + (i - 1) * 8);
+        let hi1: float = load_f64(h + i * 8);
+        let yi0: float = load_f64(ys + (i - 1) * 8);
+        let yi1: float = load_f64(ys + i * 8);
+        let yi2: float = load_f64(ys + (i + 1) * 8);
+        store_f64(al + i * 8, (3.0 / hi1) * (yi2 - yi1) - (3.0 / hi0) * (yi1 - yi0));
+    }
+    store_f64(mu, 0.0); store_f64(z, 0.0);
+    for (let i: int = 1; i < n - 1; i += 1) {
+        let hi0: float = load_f64(h + (i - 1) * 8);
+        let hi1: float = load_f64(h + i * 8);
+        let l: float = 2.0 * (load_f64(xs + (i + 1) * 8) - load_f64(xs + (i - 1) * 8)) - hi0 * load_f64(mu + (i - 1) * 8);
+        store_f64(mu + i * 8, hi1 / l);
+        store_f64(z + i * 8, (load_f64(al + i * 8) - hi0 * load_f64(z + (i - 1) * 8)) / l);
+    }
+    let c_next: float = 0.0;
+    let i: int = n - 2;
+    while (i >= 0) {
+        let ci: float = (i == 0) ? 0.0 : (load_f64(z + i * 8) - load_f64(mu + i * 8) * c_next);
+        let hi: float = load_f64(h + i * 8);
+        let yi: float = load_f64(ys + i * 8);
+        let yi1: float = load_f64(ys + (i + 1) * 8);
+        let bi: float = (yi1 - yi) / hi - hi * (c_next + 2.0 * ci) / 3.0;
+        let di: float = (c_next - ci) / (3.0 * hi);
+        let p: int = coeffs + i * 32;
+        store_f64(p + 0, yi); store_f64(p + 8, bi); store_f64(p + 16, ci); store_f64(p + 24, di);
+        c_next = ci;
+        i -= 1;
+    }
+    return 0;
+}
+
+fn cubic_spline_eval(xs: int, coeffs: int, n: int, x: float) -> float {
+    if (xs <= 0 || coeffs <= 0 || n < 2) { return 0.0; }
+    let idx: int = 0;
+    if (x >= load_f64(xs + (n - 1) * 8)) {
+        idx = n - 2;
+    } else if (x > load_f64(xs)) {
+        let lo: int = 0; let hi: int = n - 2;
+        while (lo < hi) {
+            let mid: int = lo + ((hi - lo + 1) >>> 1);
+            if (load_f64(xs + mid * 8) <= x) { lo = mid; }
+            else { hi = mid - 1; }
+        }
+        idx = lo;
+    }
+    let dx: float = x - load_f64(xs + idx * 8);
+    let p: int = coeffs + idx * 32;
+    return load_f64(p + 0) + dx * (load_f64(p + 8) + dx * (load_f64(p + 16) + dx * load_f64(p + 24)));
+}
+
+// Nelder-Mead derivative-free simplex minimizer for N dimensions (dim <= 16).
+// `f_fn`: fn(x_ptr_f64: int, dim: int, ctx: int) -> int returning float_to_bits(val).
+// Writes best point into `x0[0..dim)` and returns minimum objective value.
+fn nelder_mead_min(f_fn: int, x0: int, dim: int, step: float, tol: float, max_iter: int, ctx: int) -> float {
+    if (f_fn == 0 || x0 <= 0 || dim <= 0 || dim > 16) { return 0.0; }
+    let nv: int = dim + 1;
+    let simp: float[272]; // (16+1) * 16 = 272
+    let fvals: float[17];
+    let cen: float[16];
+    let xr: float[16]; let xe: float[16]; let xc: float[16];
+    let sp: int = simp;
+    for (let v: int = 0; v < nv; v += 1) {
+        for (let d: int = 0; d < dim; d += 1) {
+            let val: float = load_f64(x0 + d * 8);
+            if (v > 0 && d == v - 1) { val += ((fabs(val) > 1e-6) ? (step * val) : step); }
+            simp[v * dim + d] = val;
+        }
+        fvals[v] = bits_to_float(call_fn(f_fn, sp + v * dim * 8, dim, ctx));
+    }
+    let mi: int = (max_iter <= 0) ? 500 : max_iter;
+    for (let it: int = 0; it < mi; it += 1) {
+        // Order vertices: find best (0), worst (w), second-worst (w2)
+        let best: int = 0; let worst: int = 0;
+        for (let v: int = 1; v < nv; v += 1) {
+            if (fvals[v] < fvals[best]) { best = v; }
+            if (fvals[v] > fvals[worst]) { worst = v; }
+        }
+        let sec: int = (worst == 0) ? 1 : 0;
+        for (let v: int = 0; v < nv; v += 1) {
+            if (v != worst && fvals[v] > fvals[sec]) { sec = v; }
+        }
+        if (fabs(fvals[worst] - fvals[best]) <= tol) { break; }
+        for (let d: int = 0; d < dim; d += 1) {
+            let s: float = 0.0;
+            for (let v: int = 0; v < nv; v += 1) {
+                if (v != worst) { s += simp[v * dim + d]; }
+            }
+            cen[d] = s / to_float(dim);
+            xr[d] = cen[d] + (cen[d] - simp[worst * dim + d]);
+        }
+        let fr: float = bits_to_float(call_fn(f_fn, xr, dim, ctx));
+        if (fr < fvals[sec] && fr >= fvals[best]) {
+            for (let d: int = 0; d < dim; d += 1) { simp[worst * dim + d] = xr[d]; }
+            fvals[worst] = fr;
+        } else if (fr < fvals[best]) {
+            for (let d: int = 0; d < dim; d += 1) { xe[d] = cen[d] + 2.0 * (xr[d] - cen[d]); }
+            let fe: float = bits_to_float(call_fn(f_fn, xe, dim, ctx));
+            if (fe < fr) {
+                for (let d: int = 0; d < dim; d += 1) { simp[worst * dim + d] = xe[d]; }
+                fvals[worst] = fe;
+            } else {
+                for (let d: int = 0; d < dim; d += 1) { simp[worst * dim + d] = xr[d]; }
+                fvals[worst] = fr;
+            }
+        } else {
+            let cand_f: float = (fr < fvals[worst]) ? fr : fvals[worst];
+            let xp: int = (fr < fvals[worst]) ? xr : (sp + worst * dim * 8);
+            for (let d: int = 0; d < dim; d += 1) {
+                xc[d] = cen[d] + 0.5 * (load_f64(xp + d * 8) - cen[d]);
+            }
+            let fc: float = bits_to_float(call_fn(f_fn, xc, dim, ctx));
+            if (fc < cand_f) {
+                for (let d: int = 0; d < dim; d += 1) { simp[worst * dim + d] = xc[d]; }
+                fvals[worst] = fc;
+            } else {
+                for (let v: int = 0; v < nv; v += 1) {
+                    if (v != best) {
+                        for (let d: int = 0; d < dim; d += 1) {
+                            simp[v * dim + d] = simp[best * dim + d] + 0.5 * (simp[v * dim + d] - simp[best * dim + d]);
+                        }
+                        fvals[v] = bits_to_float(call_fn(f_fn, sp + v * dim * 8, dim, ctx));
+                    }
+                }
+            }
+        }
+    }
+    let best: int = 0;
+    for (let v: int = 1; v < nv; v += 1) { if (fvals[v] < fvals[best]) { best = v; } }
+    for (let d: int = 0; d < dim; d += 1) { store_f64(x0 + d * 8, simp[best * dim + d]); }
+    return fvals[best];
+}

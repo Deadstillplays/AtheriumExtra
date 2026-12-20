@@ -31,6 +31,9 @@ const VIRTIO_STATUS_DRIVER_OK    = 4;
 const VIRTIO_STATUS_FEATURES_OK  = 8;
 const VIRTIO_STATUS_FAILED       = 128;
 
+const VIRTIO_F_VERSION_1_HI      = 1;   // Bit 32 (word 1 bit 0): VirtIO 1.0+ mandatory feature
+const VIRTIO_MMIO_CFG_OFF        = 0x100;
+
 const VRING_DESC_F_NEXT          = 1;
 const VRING_DESC_F_WRITE         = 2;
 const VRING_DESC_F_INDIRECT      = 4;
@@ -227,6 +230,11 @@ fn virtio_mmio_init_device(mmio_base: int, drv_features_lo: int) -> int {
     let neg_f0 = dev_f0 & (drv_features_lo & 0xFFFFFFFF);
     mmio_write32(mmio_base + VIRTIO_MMIO_DRV_FSEL_OFF, 0);
     mmio_write32(mmio_base + VIRTIO_MMIO_DRV_FEAT_OFF, neg_f0);
+    mmio_write32(mmio_base + VIRTIO_MMIO_DEV_FSEL_OFF, 1);
+    let dev_f1 = mmio_read32(mmio_base + VIRTIO_MMIO_DEV_FEAT_OFF);
+    let neg_f1 = dev_f1 & VIRTIO_F_VERSION_1_HI;
+    mmio_write32(mmio_base + VIRTIO_MMIO_DRV_FSEL_OFF, 1);
+    mmio_write32(mmio_base + VIRTIO_MMIO_DRV_FEAT_OFF, neg_f1);
     mmio_write32(mmio_base + VIRTIO_MMIO_STATUS_OFF,
                  VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK);
     let st = mmio_read32(mmio_base + VIRTIO_MMIO_STATUS_OFF);
@@ -235,6 +243,73 @@ fn virtio_mmio_init_device(mmio_base: int, drv_features_lo: int) -> int {
         return -1;
     }
     return neg_f0;
+}
+
+// 64-bit VirtIO 1.0+ MMIO v2 handshake negotiating word 0 & word 1 (mandating VIRTIO_F_VERSION_1 when requested).
+fn virtio_mmio_init_device64(mmio_base: int, drv_feat_lo: int, drv_feat_hi: int,
+                             out_neg_lo: int, out_neg_hi: int) -> int {
+    if mmio_base == 0 { return -1; }
+    if mmio_read32(mmio_base + VIRTIO_MMIO_MAGIC_OFF) != VIRTIO_MMIO_MAGIC_VALUE { return -1; }
+    if mmio_read32(mmio_base + VIRTIO_MMIO_VERSION_OFF) < 2 { return -1; }
+    if mmio_read32(mmio_base + VIRTIO_MMIO_DEVICE_ID_OFF) == 0 { return -1; }
+
+    mmio_write32(mmio_base + VIRTIO_MMIO_STATUS_OFF, 0);
+    mem_fence();
+    mmio_write32(mmio_base + VIRTIO_MMIO_STATUS_OFF, VIRTIO_STATUS_ACK);
+    mmio_write32(mmio_base + VIRTIO_MMIO_STATUS_OFF, VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);
+
+    mmio_write32(mmio_base + VIRTIO_MMIO_DEV_FSEL_OFF, 0);
+    let dev_f0 = mmio_read32(mmio_base + VIRTIO_MMIO_DEV_FEAT_OFF);
+    let neg_f0 = dev_f0 & (drv_feat_lo & 0xFFFFFFFF);
+    mmio_write32(mmio_base + VIRTIO_MMIO_DEV_FSEL_OFF, 1);
+    let dev_f1 = mmio_read32(mmio_base + VIRTIO_MMIO_DEV_FEAT_OFF);
+    let want_hi = (drv_feat_hi | VIRTIO_F_VERSION_1_HI) & 0xFFFFFFFF;
+    let neg_f1 = dev_f1 & want_hi;
+    if (neg_f1 & VIRTIO_F_VERSION_1_HI) == 0 {
+        mmio_write32(mmio_base + VIRTIO_MMIO_STATUS_OFF, VIRTIO_STATUS_FAILED);
+        return -1;
+    }
+
+    mmio_write32(mmio_base + VIRTIO_MMIO_DRV_FSEL_OFF, 0);
+    mmio_write32(mmio_base + VIRTIO_MMIO_DRV_FEAT_OFF, neg_f0);
+    mmio_write32(mmio_base + VIRTIO_MMIO_DRV_FSEL_OFF, 1);
+    mmio_write32(mmio_base + VIRTIO_MMIO_DRV_FEAT_OFF, neg_f1);
+
+    mmio_write32(mmio_base + VIRTIO_MMIO_STATUS_OFF,
+                 VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK);
+    let st = mmio_read32(mmio_base + VIRTIO_MMIO_STATUS_OFF);
+    if (st & VIRTIO_STATUS_FEATURES_OK) == 0 {
+        mmio_write32(mmio_base + VIRTIO_MMIO_STATUS_OFF, VIRTIO_STATUS_FAILED);
+        return -1;
+    }
+    if out_neg_lo != 0 { store64(out_neg_lo, neg_f0); }
+    if out_neg_hi != 0 { store64(out_neg_hi, neg_f1); }
+    return 0;
+}
+
+fn virtio_mmio_driver_ok(mmio_base: int) -> int {
+    if mmio_base == 0 { return -1; }
+    let st = mmio_read32(mmio_base + VIRTIO_MMIO_STATUS_OFF);
+    mmio_write32(mmio_base + VIRTIO_MMIO_STATUS_OFF, st | VIRTIO_STATUS_DRIVER_OK);
+    mem_fence();
+    return 0;
+}
+
+fn virtio_mmio_ack_irq(mmio_base: int) -> int {
+    if mmio_base == 0 { return 0; }
+    let isr = mmio_read32(mmio_base + VIRTIO_MMIO_IRQ_STAT_OFF);
+    if isr != 0 { mmio_write32(mmio_base + VIRTIO_MMIO_IRQ_ACK_OFF, isr); }
+    return isr;
+}
+
+fn virtio_mmio_read_cfg32(mmio_base: int, off: int) -> int {
+    if mmio_base == 0 || off < 0 { return 0; }
+    return mmio_read32(mmio_base + VIRTIO_MMIO_CFG_OFF + off);
+}
+
+fn virtio_mmio_write_cfg32(mmio_base: int, off: int, val: int) {
+    if mmio_base == 0 || off < 0 { return; }
+    mmio_write32(mmio_base + VIRTIO_MMIO_CFG_OFF + off, val);
 }
 
 fn virtio_mmio_bind_queue(mmio_base: int, vq: *VirtQueue) -> int {

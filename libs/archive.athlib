@@ -1,0 +1,415 @@
+// archive.athlib — Pure-Atherium POSIX ustar TAR & PKZIP (Store + DEFLATE via deflate.athlib)
+// Zero libc, 5-engine & WATH bit-exact, interoperable with Python tarfile / zipfile & GNU tar / Info-ZIP.
+
+use alloc;
+use deflate;
+
+// ============================================================================
+// Endianness & Octal Utilities
+// ============================================================================
+
+inline fn _ar_rd16_le(p: int) -> int {
+    return (load8(p) & 255) | ((load8(p + 1) & 255) << 8);
+}
+inline fn _ar_rd32_le(p: int) -> int {
+    return (load8(p) & 255) | ((load8(p + 1) & 255) << 8) |
+           ((load8(p + 2) & 255) << 16) | ((load8(p + 3) & 255) << 24);
+}
+inline fn _ar_wr16_le(p: int, v: int) {
+    store8(p + 0, v & 255); store8(p + 1, (v >>> 8) & 255);
+}
+inline fn _ar_wr32_le(p: int, v: int) {
+    store8(p + 0, v & 255); store8(p + 1, (v >>> 8) & 255);
+    store8(p + 2, (v >>> 16) & 255); store8(p + 3, (v >>> 24) & 255);
+}
+
+fn _ar_write_octal(dst: int, width: int, val: int) {
+    let i: int = width - 2;
+    let x: int = val;
+    store8(dst + width - 1, 0);
+    while (i >= 0) {
+        store8(dst + i, 48 + (x & 7));
+        x = x >>> 3;
+        i -= 1;
+    }
+}
+
+fn _ar_read_octal(src: int, width: int) -> int {
+    let i: int = 0;
+    while (i < width && (load8(src + i) == 32 || load8(src + i) == 0)) { i += 1; }
+    let v: int = 0;
+    while (i < width) {
+        let c: int = load8(src + i) & 255;
+        if (c == 0 || c == 32) { break; }
+        if (c < 48 || c > 55) { return -1; }
+        v = (v << 3) | (c - 48);
+        i += 1;
+    }
+    return v;
+}
+
+// ============================================================================
+// 1. POSIX ustar TAR Writer & Reader
+// ============================================================================
+// Writer (32B): +0 buf, +8 pos, +16 cap, +24 heap (if owned)
+
+fn tar_writer_new(h: int, init_cap: int) -> int {
+    if (h == 0) { return 0; }
+    let cap: int = (init_cap < 4096) ? 4096 : init_cap;
+    let tw: int = heap_alloc(h, 32);
+    let buf: int = heap_alloc(h, cap);
+    if (tw == 0 || buf == 0) {
+        if (tw != 0) { heap_free(h, tw); }
+        if (buf != 0) { heap_free(h, buf); }
+        return 0;
+    }
+    store64(tw + 0, buf); store64(tw + 8, 0); store64(tw + 16, cap); store64(tw + 24, h);
+    return tw;
+}
+
+fn _tw_ensure(tw: int, need: int) -> int {
+    let pos: int = load64(tw + 8);
+    let cap: int = load64(tw + 16);
+    if (pos + need <= cap) { return 0; }
+    let h: int = load64(tw + 24);
+    let ncap: int = cap * 2;
+    while (ncap < pos + need) { ncap *= 2; }
+    let nb: int = heap_alloc(h, ncap);
+    if (nb == 0) { return -1; }
+    if (pos > 0) { mem_copy(nb, load64(tw + 0), pos); }
+    heap_free(h, load64(tw + 0));
+    store64(tw + 0, nb); store64(tw + 16, ncap);
+    return 0;
+}
+
+fn tar_writer_add_file(tw: int, name: int, data: int, size: int, mode: int) -> int {
+    if (tw == 0 || name == 0 || size < 0) { return -1; }
+    let nlen: int = str_len(name);
+    if (nlen <= 0 || nlen > 99) { return -1; }
+    let padded: int = (size + 511) & (-512);
+    if (_tw_ensure(tw, 512 + padded) != 0) { return -1; }
+    let buf: int = load64(tw + 0);
+    let pos: int = load64(tw + 8);
+    let hdr: int = buf + pos;
+    mem_fill(hdr, 512, 0);
+    mem_copy(hdr + 0, name, nlen);
+    _ar_write_octal(hdr + 100, 8, (mode <= 0) ? 420 : mode); // 0644
+    _ar_write_octal(hdr + 108, 8, 0);
+    _ar_write_octal(hdr + 116, 8, 0);
+    _ar_write_octal(hdr + 124, 12, size);
+    _ar_write_octal(hdr + 136, 12, 0);
+    mem_fill(hdr + 148, 8, 32); // spaces during checksum
+    store8(hdr + 156, 48);       // '0' regular file
+    // ustar magic + version "00"
+    store8(hdr+257,117); store8(hdr+258,115); store8(hdr+259,116); store8(hdr+260,97); store8(hdr+261,114); store8(hdr+262,0);
+    store8(hdr+263,48); store8(hdr+264,48);
+    let cksum: int = 0;
+    for (let i: int = 0; i < 512; i += 1) { cksum += (load8(hdr + i) & 255); }
+    _ar_write_octal(hdr + 148, 7, cksum);
+    store8(hdr + 155, 32);
+
+    if (size > 0 && data != 0) { mem_copy(hdr + 512, data, size); }
+    if (padded > size) { mem_fill(hdr + 512 + size, padded - size, 0); }
+    store64(tw + 8, pos + 512 + padded);
+    return 0;
+}
+
+// Finishes TAR with two 512-byte zero blocks, returning total bytes; caller reads `tar_writer_ptr/len`.
+fn tar_writer_finish(tw: int) -> int {
+    if (tw == 0) { return -1; }
+    if (_tw_ensure(tw, 1024) != 0) { return -1; }
+    let pos: int = load64(tw + 8);
+    mem_fill(load64(tw + 0) + pos, 1024, 0);
+    store64(tw + 8, pos + 1024);
+    return pos + 1024;
+}
+
+fn tar_writer_ptr(tw: int) -> int { return (tw == 0) ? 0 : load64(tw + 0); }
+fn tar_writer_len(tw: int) -> int { return (tw == 0) ? 0 : load64(tw + 8); }
+
+fn tar_writer_free(tw: int) {
+    if (tw == 0) { return; }
+    let h: int = load64(tw + 24);
+    heap_free(h, load64(tw + 0));
+    heap_free(h, tw);
+}
+
+// TAR Reader (40B caller buffer): +0 buf, +8 len, +16 pos, +24 cur_data, +32 cur_size
+fn tar_reader_init(tr: int, buf: int, len: int) -> int {
+    if (tr == 0 || buf == 0 || len < 512) { return -1; }
+    store64(tr + 0, buf); store64(tr + 8, len); store64(tr + 16, 0);
+    store64(tr + 24, 0); store64(tr + 32, 0);
+    return 0;
+}
+
+// Advances to next non-empty header; writes NUL-terminated name into out_name[0..ncap).
+// Returns 1 if entry found, 0 at end-of-archive, -1 if corrupt.
+fn tar_reader_next(tr: int, out_name: int, ncap: int) -> int {
+    if (tr == 0) { return -1; }
+    let buf: int = load64(tr + 0);
+    let len: int = load64(tr + 8);
+    let pos: int = load64(tr + 16);
+    if (pos + 512 > len) { return 0; }
+    let hdr: int = buf + pos;
+    let all_zero: int = 1;
+    for (let i: int = 0; i < 512; i += 1) {
+        if (load8(hdr + i) != 0) { all_zero = 0; break; }
+    }
+    if (all_zero != 0) { return 0; }
+    let want_sum: int = _ar_read_octal(hdr + 148, 8);
+    let got_sum: int = 0;
+    for (let i: int = 0; i < 512; i += 1) {
+        got_sum += (i >= 148 && i < 156) ? 32 : (load8(hdr + i) & 255);
+    }
+    if (want_sum < 0 || got_sum != want_sum) { return -1; }
+    let fsize: int = _ar_read_octal(hdr + 124, 12);
+    if (fsize < 0) { return -1; }
+    let padded: int = (fsize + 511) & (-512);
+    if (pos + 512 + padded > len) { return -1; }
+    if (out_name != 0 && ncap > 0) {
+        let k: int = 0;
+        while (k < 100 && k < ncap - 1) {
+            let c: int = load8(hdr + k);
+            if (c == 0) { break; }
+            store8(out_name + k, c);
+            k += 1;
+        }
+        store8(out_name + k, 0);
+    }
+    store64(tr + 24, hdr + 512);
+    store64(tr + 32, fsize);
+    store64(tr + 16, pos + 512 + padded);
+    return 1;
+}
+
+fn tar_reader_data(tr: int) -> int { return (tr == 0) ? 0 : load64(tr + 24); }
+fn tar_reader_size(tr: int) -> int { return (tr == 0) ? 0 : load64(tr + 32); }
+
+// ============================================================================
+// 2. PKZIP Writer & Reader (Method 0 = Store, Method 8 = DEFLATE)
+// ============================================================================
+// ZipWriter (56B): +0 heap, +8 buf, +16 pos, +24 cap, +32 cd_buf, +40 cd_pos, +48 cd_cap, +56 count -> allocate 64B!
+
+fn zip_writer_new(h: int, init_cap: int) -> int {
+    if (h == 0) { return 0; }
+    let cap: int = (init_cap < 4096) ? 4096 : init_cap;
+    let zw: int = heap_alloc(h, 64);
+    let buf: int = heap_alloc(h, cap);
+    let cd: int = heap_alloc(h, 2048);
+    if (zw == 0 || buf == 0 || cd == 0) {
+        if (zw != 0) { heap_free(h, zw); }
+        if (buf != 0) { heap_free(h, buf); }
+        if (cd != 0) { heap_free(h, cd); }
+        return 0;
+    }
+    store64(zw + 0, h);   store64(zw + 8, buf); store64(zw + 16, 0); store64(zw + 24, cap);
+    store64(zw + 32, cd); store64(zw + 40, 0);  store64(zw + 48, 2048); store64(zw + 56, 0);
+    return zw;
+}
+
+fn _zw_ensure_data(zw: int, need: int) -> int {
+    let pos: int = load64(zw + 16); let cap: int = load64(zw + 24);
+    if (pos + need <= cap) { return 0; }
+    let h: int = load64(zw + 0); let nc: int = cap * 2;
+    while (nc < pos + need) { nc *= 2; }
+    let nb: int = heap_alloc(h, nc); if (nb == 0) { return -1; }
+    if (pos > 0) { mem_copy(nb, load64(zw + 8), pos); }
+    heap_free(h, load64(zw + 8));
+    store64(zw + 8, nb); store64(zw + 24, nc);
+    return 0;
+}
+
+fn _zw_ensure_cd(zw: int, need: int) -> int {
+    let pos: int = load64(zw + 40); let cap: int = load64(zw + 48);
+    if (pos + need <= cap) { return 0; }
+    let h: int = load64(zw + 0); let nc: int = cap * 2;
+    while (nc < pos + need) { nc *= 2; }
+    let nb: int = heap_alloc(h, nc); if (nb == 0) { return -1; }
+    if (pos > 0) { mem_copy(nb, load64(zw + 32), pos); }
+    heap_free(h, load64(zw + 32));
+    store64(zw + 32, nb); store64(zw + 48, nc);
+    return 0;
+}
+
+// `compress`: 0 = Store, non-zero = DEFLATE (Method 8)
+fn zip_writer_add_file(zw: int, name: int, data: int, size: int, compress: int) -> int {
+    if (zw == 0 || name == 0 || size < 0) { return -1; }
+    let h: int = load64(zw + 0);
+    let nlen: int = str_len(name);
+    if (nlen <= 0 || nlen > 4096) { return -1; }
+    let crc: int = (size > 0 && data != 0) ? deflate_crc32(data, size) : 0;
+
+    let method: int = 0;
+    let payload: int = data;
+    let comp_sz: int = size;
+    let ctmp: int = 0;
+    if (compress != 0 && size > 0 && data != 0) {
+        let max_c: int = size + 128 + (size >>> 3);
+        ctmp = heap_alloc(h, max_c);
+        if (ctmp != 0) {
+            let dz: int = deflate_compress(data, size, ctmp, max_c, 6);
+            if (dz > 0 && dz < size) {
+                method = 8;
+                payload = ctmp;
+                comp_sz = dz;
+            }
+        }
+    }
+
+    let lfh_off: int = load64(zw + 16);
+    if (_zw_ensure_data(zw, 30 + nlen + comp_sz) != 0) {
+        if (ctmp != 0) { heap_free(h, ctmp); }
+        return -1;
+    }
+    let lf: int = load64(zw + 8) + lfh_off;
+    mem_fill(lf, 30, 0);
+    _ar_wr32_le(lf + 0,  0x04034B50); // LFH sig
+    _ar_wr16_le(lf + 4,  20);
+    _ar_wr16_le(lf + 8,  method);
+    _ar_wr32_le(lf + 14, crc);
+    _ar_wr32_le(lf + 18, comp_sz);
+    _ar_wr32_le(lf + 22, size);
+    _ar_wr16_le(lf + 26, nlen);
+    mem_copy(lf + 30, name, nlen);
+    if (comp_sz > 0 && payload != 0) { mem_copy(lf + 30 + nlen, payload, comp_sz); }
+    store64(zw + 16, lfh_off + 30 + nlen + comp_sz);
+    if (ctmp != 0) { heap_free(h, ctmp); }
+
+    if (_zw_ensure_cd(zw, 46 + nlen) != 0) { return -1; }
+    let cd_pos: int = load64(zw + 40);
+    let cd: int = load64(zw + 32) + cd_pos;
+    mem_fill(cd, 46, 0);
+    _ar_wr32_le(cd + 0,  0x02014B50); // CDH sig
+    _ar_wr16_le(cd + 4,  20);
+    _ar_wr16_le(cd + 6,  20);
+    _ar_wr16_le(cd + 10, method);
+    _ar_wr32_le(cd + 16, crc);
+    _ar_wr32_le(cd + 20, comp_sz);
+    _ar_wr32_le(cd + 24, size);
+    _ar_wr16_le(cd + 28, nlen);
+    _ar_wr32_le(cd + 42, lfh_off);
+    mem_copy(cd + 46, name, nlen);
+    store64(zw + 40, cd_pos + 46 + nlen);
+    store64(zw + 56, load64(zw + 56) + 1);
+    return 0;
+}
+
+fn zip_writer_finish(zw: int) -> int {
+    if (zw == 0) { return -1; }
+    let cd_sz: int = load64(zw + 40);
+    let cd_off: int = load64(zw + 16);
+    let cnt: int = load64(zw + 56);
+    if (_zw_ensure_data(zw, cd_sz + 22) != 0) { return -1; }
+    let buf: int = load64(zw + 8);
+    if (cd_sz > 0) { mem_copy(buf + cd_off, load64(zw + 32), cd_sz); }
+    let eocd: int = buf + cd_off + cd_sz;
+    mem_fill(eocd, 22, 0);
+    _ar_wr32_le(eocd + 0,  0x06054B50); // EOCD
+    _ar_wr16_le(eocd + 8,  cnt);
+    _ar_wr16_le(eocd + 10, cnt);
+    _ar_wr32_le(eocd + 12, cd_sz);
+    _ar_wr32_le(eocd + 16, cd_off);
+    let tot: int = cd_off + cd_sz + 22;
+    store64(zw + 16, tot);
+    return tot;
+}
+
+fn zip_writer_ptr(zw: int) -> int { return (zw == 0) ? 0 : load64(zw + 8); }
+fn zip_writer_len(zw: int) -> int { return (zw == 0) ? 0 : load64(zw + 16); }
+
+fn zip_writer_free(zw: int) {
+    if (zw == 0) { return; }
+    let h: int = load64(zw + 0);
+    heap_free(h, load64(zw + 8));
+    heap_free(h, load64(zw + 32));
+    heap_free(h, zw);
+}
+
+// ZipReader (32B): +0 buf, +8 len, +16 cd_off, +24 count
+fn zip_reader_init(zr: int, buf: int, len: int) -> int {
+    if (zr == 0 || buf == 0 || len < 22) { return -1; }
+    let lim: int = (len > 65557) ? (len - 65557) : 0;
+    let p: int = len - 22;
+    let eocd: int = -1;
+    while (p >= lim) {
+        if (_ar_rd32_le(buf + p) == 0x06054B50 && _ar_rd16_le(buf + p + 20) == len - p - 22) {
+            eocd = buf + p; break;
+        }
+        p -= 1;
+    }
+    if (eocd < 0) { return -1; }
+    let cnt: int = _ar_rd16_le(eocd + 10);
+    let cd_off: int = _ar_rd32_le(eocd + 16);
+    if (cd_off < 0 || cd_off > len) { return -1; }
+    store64(zr + 0, buf); store64(zr + 8, len);
+    store64(zr + 16, cd_off); store64(zr + 24, cnt);
+    return 0;
+}
+
+fn zip_reader_count(zr: int) -> int { return (zr == 0) ? 0 : load64(zr + 24); }
+
+fn _zr_find_cd(zr: int, idx: int) -> int {
+    let cnt: int = load64(zr + 24);
+    if (idx < 0 || idx >= cnt) { return -1; }
+    let buf: int = load64(zr + 0); let len: int = load64(zr + 8);
+    let pos: int = load64(zr + 16);
+    for (let i: int = 0; i <= idx; i += 1) {
+        if (pos + 46 > len || _ar_rd32_le(buf + pos) != 0x02014B50) { return -1; }
+        let nlen: int = _ar_rd16_le(buf + pos + 28);
+        let elen: int = _ar_rd16_le(buf + pos + 30);
+        let clen: int = _ar_rd16_le(buf + pos + 32);
+        if (i == idx) { return pos; }
+        pos += 46 + nlen + elen + clen;
+    }
+    return -1;
+}
+
+fn zip_reader_entry_info(zr: int, idx: int, out_name: int, ncap: int,
+                         out_size: int, out_method: int) -> int {
+    let pos: int = _zr_find_cd(zr, idx);
+    if (pos < 0) { return -1; }
+    let buf: int = load64(zr + 0); let len: int = load64(zr + 8);
+    let cd: int = buf + pos;
+    let nlen: int = _ar_rd16_le(cd + 28);
+    if (pos + 46 + nlen > len) { return -1; }
+    if (out_size != 0)   { store64(out_size,   _ar_rd32_le(cd + 24)); }
+    if (out_method != 0) { store64(out_method, _ar_rd16_le(cd + 10)); }
+    if (out_name != 0 && ncap > 0) {
+        let take: int = (nlen < ncap - 1) ? nlen : (ncap - 1);
+        mem_copy(out_name, cd + 46, take);
+        store8(out_name + take, 0);
+    }
+    return 0;
+}
+
+// Extract entry `idx` into `out_buf[0..out_cap)`, verifying CRC32. Returns extracted size, or -1.
+fn zip_reader_extract(zr: int, idx: int, out_buf: int, out_cap: int) -> int {
+    let pos: int = _zr_find_cd(zr, idx);
+    if (pos < 0 || out_buf == 0) { return -1; }
+    let buf: int = load64(zr + 0); let len: int = load64(zr + 8);
+    let cd: int = buf + pos;
+    let method: int = _ar_rd16_le(cd + 10);
+    let crc_exp: int = _ar_rd32_le(cd + 16);
+    let csz: int = _ar_rd32_le(cd + 20);
+    let usz: int = _ar_rd32_le(cd + 24);
+    let lfh_off: int = _ar_rd32_le(cd + 42);
+    if (usz > out_cap || lfh_off + 30 > len) { return -1; }
+    let lf: int = buf + lfh_off;
+    if (_ar_rd32_le(lf + 0) != 0x04034B50) { return -1; }
+    let lnlen: int = _ar_rd16_le(lf + 26);
+    let lelen: int = _ar_rd16_le(lf + 28);
+    let data_off: int = lfh_off + 30 + lnlen + lelen;
+    if (data_off + csz > len) { return -1; }
+    if (method == 0) {
+        if (csz != usz) { return -1; }
+        if (usz > 0) { mem_copy(out_buf, buf + data_off, usz); }
+    } else if (method == 8) {
+        let dec: int = deflate_decompress(buf + data_off, csz, out_buf, out_cap);
+        if (dec != usz) { return -1; }
+    } else {
+        return -1;
+    }
+    let crc_got: int = (usz > 0) ? deflate_crc32(out_buf, usz) : 0;
+    if (crc_got != crc_exp) { return -1; }
+    return usz;
+}
