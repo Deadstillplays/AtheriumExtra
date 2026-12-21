@@ -152,19 +152,20 @@ fn http_build_request(h: int, method: int, path: int, host: int, body: int) -> i
     if (blen < 0 || blen > 67108672) { return 0; }
     let sb: int = sb_new(h, 192 + blen);
     if (sb == 0) { return 0; }
-    sb_append(h, sb, method);
-    sb_append(h, sb, str_addr(" "));
-    sb_append(h, sb, path);
-    sb_append(h, sb, str_addr(" HTTP/1.1\r\nHost: "));
-    sb_append(h, sb, host);
-    sb_append(h, sb, str_addr("\r\nConnection: close\r\n"));
+    if (sb_append(h, sb, method) == 0 || sb_append(h, sb, str_addr(" ")) == 0 ||
+        sb_append(h, sb, path) == 0 || sb_append(h, sb, str_addr(" HTTP/1.1\r\nHost: ")) == 0 ||
+        sb_append(h, sb, host) == 0 || sb_append(h, sb, str_addr("\r\nConnection: close\r\n")) == 0) {
+        sb_free(h, sb); return 0;
+    }
     if (blen > 0) {
-        sb_append(h, sb, str_addr("Content-Length: "));
-        sb_append_int(h, sb, blen);
-        sb_append(h, sb, str_addr("\r\n\r\n"));
-        sb_append(h, sb, body);
+        if (sb_append(h, sb, str_addr("Content-Length: ")) == 0 ||
+            sb_append_int(h, sb, blen) == 0 ||
+            sb_append(h, sb, str_addr("\r\n\r\n")) == 0 ||
+            sb_append(h, sb, body) == 0) {
+            sb_free(h, sb); return 0;
+        }
     } else {
-        sb_append(h, sb, str_addr("\r\n"));
+        if (sb_append(h, sb, str_addr("\r\n")) == 0) { sb_free(h, sb); return 0; }
     }
     return sb;
 }
@@ -175,15 +176,13 @@ fn http_build_response(h: int, status: int, content_type: int, body_ptr: int, bo
     }
     let sb: int = sb_new(h, 192 + body_len);
     if (sb == 0) { return 0; }
-    sb_append(h, sb, str_addr("HTTP/1.1 "));
-    sb_append_int(h, sb, status);
-    sb_append(h, sb, str_addr(" "));
-    sb_append(h, sb, http_status_text(status));
-    sb_append(h, sb, str_addr("\r\nContent-Type: "));
-    sb_append(h, sb, content_type);
-    sb_append(h, sb, str_addr("\r\nContent-Length: "));
-    sb_append_int(h, sb, body_len);
-    sb_append(h, sb, str_addr("\r\nConnection: close\r\n\r\n"));
+    if (sb_append(h, sb, str_addr("HTTP/1.1 ")) == 0 || sb_append_int(h, sb, status) == 0 ||
+        sb_append(h, sb, str_addr(" ")) == 0 || sb_append(h, sb, http_status_text(status)) == 0 ||
+        sb_append(h, sb, str_addr("\r\nContent-Type: ")) == 0 || sb_append(h, sb, content_type) == 0 ||
+        sb_append(h, sb, str_addr("\r\nContent-Length: ")) == 0 || sb_append_int(h, sb, body_len) == 0 ||
+        sb_append(h, sb, str_addr("\r\nConnection: close\r\n\r\n")) == 0) {
+        sb_free(h, sb); return 0;
+    }
     if (body_len > 0 && body_ptr != 0) {
         if (sb_append_raw(h, sb, body_ptr, body_len) == 0) {
             sb_free(h, sb);
@@ -343,8 +342,10 @@ fn http_parse_request(raw: int, raw_len: int, out_req: *HttpRequest) -> int {
                 if (seen_cl != 0 && v != cl_val) { return -1; }
                 seen_cl = 1; cl_val = v;
             } else if (_http_eq_ci(raw + hpos, col - hpos, "Transfer-Encoding") != 0) {
+                if (seen_te != 0) { return -1; } // RFC 9112 §6.3 duplicate Transfer-Encoding rejection
                 seen_te = 1;
-                if (_http_eq_ci(raw + vs, ve - vs, "chunked") != 0) { is_chunked = 1; }
+                if (_http_eq_ci(raw + vs, ve - vs, "chunked") == 0) { return -1; }
+                is_chunked = 1;
             }
         }
         hpos = heol + 1;
@@ -373,12 +374,17 @@ fn http_chunked_encode(h: int, body: int, body_len: int) -> int {
         let x: int = body_len;
         let hn: int = 0;
         while (x > 0 && hn < 24) { hex[hn] = http_hex_char(x & 15); x = x >>> 4; hn += 1; }
-        for (let i: int = hn - 1; i >= 0; i -= 1) { sb_push_char(h, sb, hex[i]); }
-        sb_append(h, sb, str_addr("\r\n"));
-        sb_append_raw(h, sb, body, body_len);
-        sb_append(h, sb, str_addr("\r\n"));
+        for (let i: int = hn - 1; i >= 0; i -= 1) {
+            if (sb_push_char(h, sb, hex[i]) == 0) { sb_free(h, sb); return 0; }
+        }
+        if (sb_append(h, sb, str_addr("\r\n")) == 0 ||
+            sb_append_raw(h, sb, body, body_len) == 0 ||
+            sb_append(h, sb, str_addr("\r\n")) == 0) {
+            sb_free(h, sb);
+            return 0;
+        }
     }
-    sb_append(h, sb, str_addr("0\r\n\r\n"));
+    if (sb_append(h, sb, str_addr("0\r\n\r\n")) == 0) { sb_free(h, sb); return 0; }
     return sb;
 }
 
@@ -404,7 +410,7 @@ fn http_chunked_decode(h: int, raw: int, raw_len: int) -> int {
         pos += 1; // '\n'
         if (csz == 0) { saw_end = 1; break; }
         if (csz > raw_len - pos) { sb_free(h, sb); return 0; }
-        sb_append_raw(h, sb, raw + pos, csz);
+        if (sb_append_raw(h, sb, raw + pos, csz) == 0) { sb_free(h, sb); return 0; }
         pos += csz;
         if (pos < raw_len && load8(raw + pos) == 13) { pos += 1; }
         if (pos >= raw_len || load8(raw + pos) != 10) { sb_free(h, sb); return 0; }
@@ -431,7 +437,12 @@ fn http_cookie_get(h: int, raw: int, raw_len: int, cookie_name: int) -> int {
         while (eq < semi && load8(cs + eq) != 61) { eq += 1; }
         if (eq - pos == nlen && mem_cmp(cs + pos, cookie_name, nlen) == 0 && eq < semi) {
             out = sb_new(h, semi - eq + 4);
-            if (out != 0 && semi - eq - 1 > 0) { sb_append_raw(h, out, cs + eq + 1, semi - eq - 1); }
+            if (out != 0 && semi - eq - 1 > 0) {
+                if (sb_append_raw(h, out, cs + eq + 1, semi - eq - 1) == 0) {
+                    sb_free(h, out);
+                    out = 0;
+                }
+            }
             break;
         }
         pos = semi + 1;
@@ -477,39 +488,51 @@ fn http_req_builder_new(h: int, method: int, path: int, host: int) -> int {
     if (_http_has_crlf(method) != 0 || _http_has_crlf(path) != 0 || _http_has_crlf(host) != 0) { return 0; }
     let sb: int = sb_new(h, 256);
     if (sb == 0) { return 0; }
-    sb_append(h, sb, method); sb_append(h, sb, str_addr(" "));
-    sb_append(h, sb, path);   sb_append(h, sb, str_addr(" HTTP/1.1\r\nHost: "));
-    sb_append(h, sb, host);   sb_append(h, sb, str_addr("\r\n"));
+    if (sb_append(h, sb, method) == 0 || sb_append(h, sb, str_addr(" ")) == 0 ||
+        sb_append(h, sb, path) == 0 || sb_append(h, sb, str_addr(" HTTP/1.1\r\nHost: ")) == 0 ||
+        sb_append(h, sb, host) == 0 || sb_append(h, sb, str_addr("\r\n")) == 0) {
+        sb_free(h, sb);
+        return 0;
+    }
     return sb;
 }
 
 fn http_resp_builder_new(h: int, status: int) -> int {
     let sb: int = sb_new(h, 256);
     if (sb == 0) { return 0; }
-    sb_append(h, sb, str_addr("HTTP/1.1 "));
-    sb_append_int(h, sb, status);
-    sb_append(h, sb, str_addr(" "));
-    sb_append(h, sb, http_status_text(status));
-    sb_append(h, sb, str_addr("\r\n"));
+    if (sb_append(h, sb, str_addr("HTTP/1.1 ")) == 0 || sb_append_int(h, sb, status) == 0 ||
+        sb_append(h, sb, str_addr(" ")) == 0 || sb_append(h, sb, http_status_text(status)) == 0 ||
+        sb_append(h, sb, str_addr("\r\n")) == 0) {
+        sb_free(h, sb);
+        return 0;
+    }
     return sb;
 }
 
 fn http_builder_header(h: int, sb: int, key: int, val: int) -> int {
     if (sb == 0 || _http_has_crlf(key) != 0 || _http_has_crlf(val) != 0) { return -1; }
-    sb_append(h, sb, key); sb_append(h, sb, str_addr(": "));
-    sb_append(h, sb, val); sb_append(h, sb, str_addr("\r\n"));
+    if (sb_append(h, sb, key) == 0 || sb_append(h, sb, str_addr(": ")) == 0 ||
+        sb_append(h, sb, val) == 0 || sb_append(h, sb, str_addr("\r\n")) == 0) {
+        return -1;
+    }
     return 0;
 }
 
 fn http_builder_finish(h: int, sb: int, body_ptr: int, body_len: int) -> int {
     if (sb == 0 || body_len < 0) { return 0; }
     if (body_len > 0 && body_ptr != 0) {
-        sb_append(h, sb, str_addr("Content-Length: "));
-        sb_append_int(h, sb, body_len);
-        sb_append(h, sb, str_addr("\r\n\r\n"));
-        sb_append_raw(h, sb, body_ptr, body_len);
+        if (sb_append(h, sb, str_addr("Content-Length: ")) == 0 ||
+            sb_append_int(h, sb, body_len) == 0 ||
+            sb_append(h, sb, str_addr("\r\n\r\n")) == 0 ||
+            sb_append_raw(h, sb, body_ptr, body_len) == 0) {
+            sb_free(h, sb);
+            return 0;
+        }
     } else {
-        sb_append(h, sb, str_addr("Content-Length: 0\r\n\r\n"));
+        if (sb_append(h, sb, str_addr("Content-Length: 0\r\n\r\n")) == 0) {
+            sb_free(h, sb);
+            return 0;
+        }
     }
     return sb;
 }
