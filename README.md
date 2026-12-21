@@ -1,6 +1,6 @@
 # AtheriumExtra
 
-Official extra libraries, language plugins, and themes for the **Atherium** programming language and **Atherium Studio**.
+Official extra libraries, language plugins, and themes for the **Atherium v0.34.0** programming language and **Atherium Studio**.
 
 - Core language & essential core libraries: [Deadstillplays/Atherium](https://github.com/Deadstillplays/Atherium)
 - Desktop IDE: [Deadstillplays/AtheriumStudio](https://github.com/Deadstillplays/AtheriumStudio)

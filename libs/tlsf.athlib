@@ -5,36 +5,28 @@ const TLSF_MAGIC:       int = 0x544C534656303031; // "TLSFV001"
 const TLSF_FL_MAX:      int = 32;
 const TLSF_SL_CNT:      int = 16;                 // 2^4 second-level bins per first-level class
 const TLSF_MIN_BLK:     int = 32;                 // 16B header + min 16B payload/links
-const TLSF_HDR_BYTES:   int = 4416;               // 64B fields + 32*8 sl_bitmap + 512*8 heads
+const TLSF_HDR_BYTES:   int = 4288;               // 64B fields + 32*4 sl_bitmap + 512*8 heads
 
 const _TLSF_FREE_BIT:   int = 1;
 const _TLSF_PFREE_BIT:  int = 2;
-const _TLSF_SZ_MASK:    int = 0x0000FFFFFFFFFFF8; // bits 3..47: 16B-aligned size up to 256 TiB
+const _TLSF_SZ_MASK:    int = 0x0000FFFFFFFFFFF0; // bits 4..47: 16B-aligned size up to 256 TiB
 const _TLSF_MAC_SHIFT:  int = 48;
+const _TLSF_MAX_BLK:    int = 1 << 39;            // 512 GiB max block represented in 32 FL classes
 
 inline fn _tlsf_fls(x: int) -> int {
-    if (x <= 0) { return -1; }
-    let r: int = 0;
-    let v: int = x;
-    if ((v >>> 32) != 0) { v = v >>> 32; r += 32; }
-    if ((v >>> 16) != 0) { v = v >>> 16; r += 16; }
-    if ((v >>> 8)  != 0) { v = v >>> 8;  r += 8; }
-    if ((v >>> 4)  != 0) { v = v >>> 4;  r += 4; }
-    if ((v >>> 2)  != 0) { v = v >>> 2;  r += 2; }
-    if ((v >>> 1)  != 0) { r += 1; }
-    return r;
+    return (x <= 0) ? -1 : (63 - clz(x));
 }
 
 inline fn _tlsf_ffs(x: int) -> int {
-    if (x == 0) { return -1; }
-    let lsb: int = x & (-x);
-    return _tlsf_fls(lsb);
+    return (x == 0) ? -1 : ctz(x);
+}
+
+inline fn _tlsf_mac16_mix(x: int) -> int {
+    return (((x ^ (x >>> 29)) * (-7723592293110705685)) >>> 48) & 0xFFFF;
 }
 
 inline fn _tlsf_mac16(t: int, blk: int, bsz: int) -> int {
-    let x: int = (blk ^ t) + (bsz * (-4658895280553007687)) + 0x9E3779B97F4A7C15;
-    x = (x ^ (x >>> 29)) * (-7723592293110705685);
-    return (x >>> 48) & 0xFFFF;
+    return _tlsf_mac16_mix((blk ^ t) + (bsz * (-4658895280553007687)) + 0x9E3779B97F4A7C15);
 }
 
 inline fn _tlsf_blk_size(hdr: int) -> int {
@@ -45,47 +37,59 @@ inline fn _tlsf_pack_hdr(t: int, blk: int, bsz: int, flags: int) -> int {
     return (_tlsf_mac16(t, blk, bsz) << _TLSF_MAC_SHIFT) | (bsz & _TLSF_SZ_MASK) | (flags & 3);
 }
 
-fn _tlsf_insert_free(t: int, blk: int, bsz: int) {
+inline fn _tlsf_bin_fl(bsz: int) -> int {
+    let fl: int = 0;
+    if (bsz >= 256) {
+        fl = (63 - clz(bsz)) - 7;
+        if (fl >= TLSF_FL_MAX) { fl = TLSF_FL_MAX - 1; }
+    }
+    return fl;
+}
+
+inline fn _tlsf_bin_sl(bsz: int) -> int {
+    let sl: int = 0;
+    if (bsz < 256) {
+        sl = bsz >>> 4;
+    } else {
+        let lg: int = 63 - clz(bsz);
+        sl = (lg - 7 >= TLSF_FL_MAX) ? 15 : ((bsz >>> (lg - 4)) & 15);
+    }
+    return sl;
+}
+
+inline fn _tlsf_insert_free(t: int, blk: int, bsz: int) {
     let fl: int = 0;
     let sl: int = 0;
-    if (bsz < 64) {
-        fl = 0;
-        sl = (bsz - TLSF_MIN_BLK) >>> 4;
+    if (bsz < 256) {
+        sl = bsz >>> 4;
     } else {
-        let lg: int = _tlsf_fls(bsz);
-        fl = lg - 5;
-        sl = (bsz >>> (lg - 4)) & 15;
-        if (fl >= TLSF_FL_MAX) { fl = TLSF_FL_MAX - 1; sl = 15; }
+        let lg: int = 63 - clz(bsz);
+        fl = lg - 7;
+        if (fl >= TLSF_FL_MAX) {
+            fl = TLSF_FL_MAX - 1;
+            sl = 15;
+        } else {
+            sl = (bsz >>> (lg - 4)) & 15;
+        }
     }
-    let slot: int = t + 320 + ((fl * TLSF_SL_CNT + sl) * 8);
+    let slot: int = t + 192 + ((fl * TLSF_SL_CNT + sl) * 8);
     let head: int = load64(slot);
     store64(blk + 16, head);
     store64(blk + 24, 0);
     if (head != 0) { store64(head + 24, blk); }
     store64(slot, blk);
 
-    let slm_ptr: int = t + 64 + fl * 8;
-    store64(slm_ptr, load64(slm_ptr) | (1 << sl));
+    let slm_ptr: int = t + 64 + fl * 4;
+    store32(slm_ptr, load32(slm_ptr) | (1 << sl));
     store64(t + 24, load64(t + 24) | (1 << fl));
     store64(t + 48, load64(t + 48) + bsz);
     store64(t + 56, load64(t + 56) + 1);
 }
 
-fn _tlsf_remove_free(t: int, blk: int, bsz: int) {
-    let fl: int = 0;
-    let sl: int = 0;
-    if (bsz < 64) {
-        fl = 0;
-        sl = (bsz - TLSF_MIN_BLK) >>> 4;
-    } else {
-        let lg: int = _tlsf_fls(bsz);
-        fl = lg - 5;
-        sl = (bsz >>> (lg - 4)) & 15;
-        if (fl >= TLSF_FL_MAX) { fl = TLSF_FL_MAX - 1; sl = 15; }
-    }
+inline fn _tlsf_remove_free_bin(t: int, blk: int, bsz: int, fl: int, sl: int) {
     let nxt: int = load64(blk + 16);
     let prv: int = load64(blk + 24);
-    let slot: int = t + 320 + ((fl * TLSF_SL_CNT + sl) * 8);
+    let slot: int = t + 192 + ((fl * TLSF_SL_CNT + sl) * 8);
     if (prv != 0) {
         store64(prv + 16, nxt);
     } else {
@@ -95,9 +99,9 @@ fn _tlsf_remove_free(t: int, blk: int, bsz: int) {
     store64(blk + 16, 0);
     store64(blk + 24, 0);
     if (load64(slot) == 0) {
-        let slm_ptr: int = t + 64 + fl * 8;
-        let slm: int = load64(slm_ptr) & (~(1 << sl));
-        store64(slm_ptr, slm);
+        let slm_ptr: int = t + 64 + fl * 4;
+        let slm: int = load32(slm_ptr) & (~(1 << sl));
+        store32(slm_ptr, slm);
         if (slm == 0) {
             store64(t + 24, load64(t + 24) & (~(1 << fl)));
         }
@@ -106,34 +110,111 @@ fn _tlsf_remove_free(t: int, blk: int, bsz: int) {
     store64(t + 56, load64(t + 56) - 1);
 }
 
-fn _tlsf_find_suitable(t: int, sz: int) -> int {
+inline fn _tlsf_remove_free(t: int, blk: int, bsz: int) {
     let fl: int = 0;
     let sl: int = 0;
-    let adj: int = sz;
-    if (adj >= 64) {
-        let lg: int = _tlsf_fls(adj);
+    if (bsz < 256) {
+        sl = bsz >>> 4;
+    } else {
+        let lg: int = 63 - clz(bsz);
+        fl = lg - 7;
+        if (fl >= TLSF_FL_MAX) {
+            fl = TLSF_FL_MAX - 1;
+            sl = 15;
+        } else {
+            sl = (bsz >>> (lg - 4)) & 15;
+        }
+    }
+    _tlsf_remove_free_bin(t, blk, bsz, fl, sl);
+}
+
+inline fn _tlsf_find_suitable(t: int, sz: int) -> int {
+    let blk: int = 0;
+    if (sz > 0 && sz < _TLSF_MAX_BLK) {
+        let fl: int = 0;
+        let sl: int = 0;
+        let ok: int = 1;
+        if (sz >= 256) {
+            let lg: int = 63 - clz(sz);
+            let round: int = (1 << (lg - 4)) - 1;
+            let adj: int = (sz + round) & (~round);
+            if (adj >= _TLSF_MAX_BLK) {
+                ok = 0;
+            } else {
+                let lg2: int = 63 - clz(adj);
+                fl = lg2 - 7;
+                sl = (adj >>> (lg2 - 4)) & 15;
+            }
+        } else {
+            fl = 0;
+            sl = sz >>> 4;
+        }
+        if (ok != 0) {
+            let fl_bm: int = load64(t + 24) & 0xFFFFFFFF;
+            let sl_bm: int = load32(t + 64 + fl * 4) & ((-1) << sl);
+            if (sl_bm == 0) {
+                let fl_above: int = fl_bm & ((-1) << (fl + 1));
+                if (fl_above != 0) {
+                    fl = ctz(fl_above);
+                    sl_bm = load32(t + 64 + fl * 4);
+                }
+            }
+            if (sl_bm != 0) {
+                sl = ctz(sl_bm);
+                blk = load64(t + 192 + ((fl * TLSF_SL_CNT + sl) * 8));
+            }
+        }
+    }
+    return blk;
+}
+
+fn _tlsf_pop_suitable(t: int, sz: int) -> int {
+    if (sz <= 0 || sz >= _TLSF_MAX_BLK) { return 0; }
+    let fl: int = 0;
+    let sl: int = 0;
+    if (sz >= 256) {
+        let lg: int = 63 - clz(sz);
         let round: int = (1 << (lg - 4)) - 1;
-        adj = (adj + round) & (~round);
-        let lg2: int = _tlsf_fls(adj);
-        fl = lg2 - 5;
+        let adj: int = (sz + round) & (~round);
+        if (adj >= _TLSF_MAX_BLK) { return 0; }
+        let lg2: int = 63 - clz(adj);
+        fl = lg2 - 7;
         sl = (adj >>> (lg2 - 4)) & 15;
-        if (fl >= TLSF_FL_MAX) { fl = TLSF_FL_MAX - 1; sl = 15; }
     } else {
         fl = 0;
-        sl = (adj - TLSF_MIN_BLK) >>> 4;
+        sl = sz >>> 4;
     }
-
-    let fl_bm: int = load64(t + 24);
-    let sl_bm: int = load64(t + 64 + fl * 8) & ((-1) << sl);
+    let fl_bm: int = load64(t + 24) & 0xFFFFFFFF;
+    let sl_bm: int = load32(t + 64 + fl * 4) & ((-1) << sl);
     if (sl_bm == 0) {
         let fl_above: int = fl_bm & ((-1) << (fl + 1));
         if (fl_above == 0) { return 0; }
-        fl = _tlsf_ffs(fl_above);
-        sl_bm = load64(t + 64 + fl * 8);
+        fl = ctz(fl_above);
+        sl_bm = load32(t + 64 + fl * 4);
         if (sl_bm == 0) { return 0; }
     }
-    sl = _tlsf_ffs(sl_bm);
-    return load64(t + 320 + ((fl * TLSF_SL_CNT + sl) * 8));
+    sl = ctz(sl_bm);
+    let slot: int = t + 192 + ((fl * TLSF_SL_CNT + sl) * 8);
+    let blk: int = load64(slot);
+    if (blk == 0) { return 0; }
+    let nxt: int = load64(blk + 16);
+    store64(slot, nxt);
+    if (nxt != 0) {
+        store64(nxt + 24, 0);
+    } else {
+        let slm_ptr: int = t + 64 + fl * 4;
+        let slm: int = load32(slm_ptr) & (~(1 << sl));
+        store32(slm_ptr, slm);
+        if (slm == 0) {
+            store64(t + 24, load64(t + 24) & (~(1 << fl)));
+        }
+    }
+    store64(blk + 16, 0);
+    store64(blk + 24, 0);
+    let bsz: int = _tlsf_blk_size(load64(blk + 0));
+    store64(t + 48, load64(t + 48) - bsz);
+    store64(t + 56, load64(t + 56) - 1);
+    return blk;
 }
 
 fn tlsf_init(base: int, cap: int) -> int {
@@ -181,16 +262,15 @@ fn tlsf_free_bytes(t: int) -> int {
 
 fn tlsf_alloc(t: int, size: int) -> int {
     if (t <= 0 || size <= 0 || load64(t) != TLSF_MAGIC) { return 0; }
-    if (size > 0x7FFFFFFFFFFF0000) { return 0; }
+    if (size > _TLSF_MAX_BLK - 32) { return 0; }
     let need: int = (16 + size + 15) & (-16);
     if (need < TLSF_MIN_BLK) { need = TLSF_MIN_BLK; }
 
-    let blk: int = _tlsf_find_suitable(t, need);
+    let blk: int = _tlsf_pop_suitable(t, need);
     if (blk == 0) { return 0; }
     let hdr: int = load64(blk + 0);
     let bsz: int = _tlsf_blk_size(hdr);
     let pfree: int = hdr & _TLSF_PFREE_BIT;
-    _tlsf_remove_free(t, blk, bsz);
 
     let rem: int = bsz - need;
     let aend: int = load64(t + 16);
@@ -230,9 +310,12 @@ priv fn _tlsf_trim_tail(t: int, blk: int, bsz: int, pfree: int, need_sz: int) {
         let ah: int = load64(after + 0);
         if ((ah & _TLSF_FREE_BIT) != 0) {
             let absz: int = _tlsf_blk_size(ah);
-            _tlsf_remove_free(t, after, absz);
-            tail_sz = tail_sz + absz;
-            after = tail + tail_sz;
+            if (absz >= TLSF_MIN_BLK && (absz & 15) == 0 && after + absz <= aend &&
+                ah == _tlsf_pack_hdr(t, after, absz, ah & 3)) {
+                _tlsf_remove_free(t, after, absz);
+                tail_sz = tail_sz + absz;
+                after = tail + tail_sz;
+            }
         }
     }
     store64(blk + 0, _tlsf_pack_hdr(t, blk, need_sz, pfree));
@@ -249,13 +332,17 @@ priv fn _tlsf_trim_tail(t: int, blk: int, bsz: int, pfree: int, need_sz: int) {
 }
 
 fn tlsf_alloc_aligned(t: int, size: int, align: int) -> int {
+    if (t <= 0 || size <= 0 || align <= 0 || (align & (align - 1)) != 0 || load64(t) != TLSF_MAGIC) {
+        return 0;
+    }
     if (align <= 16) { return tlsf_alloc(t, size); }
-    if (t <= 0 || size <= 0 || (align & (align - 1)) != 0 || load64(t) != TLSF_MAGIC) { return 0; }
+    if (size > _TLSF_MAX_BLK - 32) { return 0; }
     let need_sz: int = (16 + size + 15) & (-16);
     if (need_sz < TLSF_MIN_BLK) { need_sz = TLSF_MIN_BLK; }
     // Over-allocate enough to split off an aligned >=32B free prefix block if needed.
+    if (align > _TLSF_MAX_BLK - TLSF_MIN_BLK) { return 0; }
     let gap_req: int = align + TLSF_MIN_BLK;
-    if (size > 0x7FFFFFFFFFFF0000 - gap_req) { return 0; }
+    if (size > _TLSF_MAX_BLK - 32 - gap_req) { return 0; }
     let p: int = tlsf_alloc(t, size + gap_req);
     if (p == 0) { return 0; }
     if ((p & (align - 1)) == 0) {
@@ -314,51 +401,90 @@ fn tlsf_free(t: int, ptr: int) -> int {
     let hdr: int = load64(blk + 0);
     if ((hdr & _TLSF_FREE_BIT) != 0) { return -1; }
     let bsz: int = _tlsf_blk_size(hdr);
-    if (bsz < TLSF_MIN_BLK || (bsz & 15) != 0 || blk + bsz > aend) { return -1; }
+    if (bsz < TLSF_MIN_BLK || (bsz & 15) != 0 || bsz > aend - blk) { return -1; }
     if (hdr != _tlsf_pack_hdr(t, blk, bsz, hdr & 3)) { return -1; }
+
+    // Pre-validate previous neighbor (if marked free) BEFORE mutating any state
+    let pfree: int = hdr & _TLSF_PFREE_BIT;
+    let has_prev: int = 0;
+    let pblk: int = 0;
+    let pbsz: int = 0;
+    let prev_pfree: int = 0;
+    if (pfree != 0) {
+        pblk = load64(blk + 8);
+        if (pblk < astart || pblk >= blk || (pblk & 15) != 0) { return -1; }
+        let phdr: int = load64(pblk + 0);
+        if ((phdr & _TLSF_FREE_BIT) == 0) { return -1; }
+        pbsz = _tlsf_blk_size(phdr);
+        if (pbsz < TLSF_MIN_BLK || (pbsz & 15) != 0 || pblk + pbsz != blk) { return -1; }
+        if (phdr != _tlsf_pack_hdr(t, pblk, pbsz, phdr & 3)) { return -1; }
+        has_prev = 1;
+        prev_pfree = phdr & _TLSF_PFREE_BIT;
+    }
+
+    // Pre-validate next neighbor / epilogue sentinel BEFORE mutating any state
+    let nxt: int = blk + bsz;
+    if (nxt > aend) { return -1; }
+    let nhdr: int = load64(nxt + 0);
+    let nbsz: int = _tlsf_blk_size(nhdr);
+    if ((nhdr & _TLSF_PFREE_BIT) != 0 || (nbsz & 15) != 0) { return -1; }
+    if (nhdr != _tlsf_pack_hdr(t, nxt, nbsz, nhdr & 3)) { return -1; }
+    let has_nxt_free: int = 0;
+    let after_nxt: int = nxt;
+    let after_hdr: int = nhdr;
+    let after_bsz: int = nbsz;
+    if (nxt == aend) {
+        if (nbsz != 16 || (nhdr & _TLSF_FREE_BIT) != 0) { return -1; }
+    } else {
+        if (nbsz < TLSF_MIN_BLK || nbsz > aend - nxt) { return -1; }
+        if ((nhdr & _TLSF_FREE_BIT) != 0) {
+            let anxt: int = nxt + nbsz;
+            if (anxt > aend) { return -1; }
+            let ah: int = load64(anxt + 0);
+            let absz: int = _tlsf_blk_size(ah);
+            if ((ah & _TLSF_PFREE_BIT) == 0 || (absz & 15) != 0) { return -1; }
+            if (ah != _tlsf_pack_hdr(t, anxt, absz, ah & 3)) { return -1; }
+            if (anxt == aend) {
+                if (absz != 16 || (ah & _TLSF_FREE_BIT) != 0) { return -1; }
+            } else if (absz < TLSF_MIN_BLK || absz > aend - anxt || (ah & _TLSF_FREE_BIT) != 0) {
+                return -1;
+            }
+            has_nxt_free = 1;
+            after_nxt = anxt;
+            after_hdr = ah;
+            after_bsz = absz;
+        }
+    }
 
     store64(t + 32, load64(t + 32) - bsz);
     store64(t + 40, load64(t + 40) - 1);
 
-    let pfree: int = hdr & _TLSF_PFREE_BIT;
-    if (pfree != 0) {
-        let pblk: int = load64(blk + 8);
-        if (pblk < astart || pblk >= blk) { return -1; }
-        let phdr: int = load64(pblk + 0);
-        if ((phdr & _TLSF_FREE_BIT) == 0) { return -1; }
-        let pbsz: int = _tlsf_blk_size(phdr);
+    if (has_prev != 0) {
         _tlsf_remove_free(t, pblk, pbsz);
         blk = pblk;
         bsz = bsz + pbsz;
-        pfree = phdr & _TLSF_PFREE_BIT;
+        pfree = prev_pfree;
     }
-
-    let nxt: int = blk + bsz;
-    if (nxt < aend) {
-        let nhdr: int = load64(nxt + 0);
-        if ((nhdr & _TLSF_FREE_BIT) != 0) {
-            let nbsz: int = _tlsf_blk_size(nhdr);
-            _tlsf_remove_free(t, nxt, nbsz);
-            bsz = bsz + nbsz;
-            nxt = blk + bsz;
-        }
+    if (has_nxt_free != 0) {
+        _tlsf_remove_free(t, nxt, nbsz);
+        bsz = bsz + nbsz;
+        nxt = after_nxt;
+        nhdr = after_hdr;
+        nbsz = after_bsz;
     }
 
     store64(blk + 0, _tlsf_pack_hdr(t, blk, bsz, pfree | _TLSF_FREE_BIT));
-    if (nxt <= aend) {
-        let eh: int = load64(nxt + 0);
-        let ebsz: int = _tlsf_blk_size(eh);
-        store64(nxt + 0, _tlsf_pack_hdr(t, nxt, ebsz, (eh & _TLSF_FREE_BIT) | _TLSF_PFREE_BIT));
-        store64(nxt + 8, blk);
-    }
+    store64(nxt + 0, _tlsf_pack_hdr(t, nxt, nbsz, (nhdr & _TLSF_FREE_BIT) | _TLSF_PFREE_BIT));
+    store64(nxt + 8, blk);
     _tlsf_insert_free(t, blk, bsz);
     return 0;
 }
 
 fn tlsf_realloc(t: int, ptr: int, new_size: int) -> int {
     if (ptr == 0) { return tlsf_alloc(t, new_size); }
-    if (new_size <= 0) { tlsf_free(t, ptr); return 0; }
-    if (new_size > 0x7FFFFFFFFFFF0000) { return 0; }
+    if (new_size < 0) { return 0; }
+    if (new_size == 0) { tlsf_free(t, ptr); return 0; }
+    if (new_size > _TLSF_MAX_BLK - 32) { return 0; }
     if (t <= 0 || load64(t) != TLSF_MAGIC) { return 0; }
     let astart: int = load64(t + 8);
     let aend: int   = load64(t + 16);
@@ -367,40 +493,93 @@ fn tlsf_realloc(t: int, ptr: int, new_size: int) -> int {
     let hdr: int = load64(blk + 0);
     if ((hdr & _TLSF_FREE_BIT) != 0) { return 0; }
     let old_bsz: int = _tlsf_blk_size(hdr);
-    if (old_bsz < TLSF_MIN_BLK || hdr != _tlsf_pack_hdr(t, blk, old_bsz, hdr & 3)) { return 0; }
+    if (old_bsz < TLSF_MIN_BLK || (old_bsz & 15) != 0 || old_bsz > aend - blk) { return 0; }
+    if (hdr != _tlsf_pack_hdr(t, blk, old_bsz, hdr & 3)) { return 0; }
+
+    // Validate trailing neighbor/sentinel BEFORE mutating or returning ptr
+    let nxt: int = blk + old_bsz;
+    if (nxt > aend) { return 0; }
+    let nhdr: int = load64(nxt + 0);
+    let nbsz: int = _tlsf_blk_size(nhdr);
+    if ((nhdr & _TLSF_PFREE_BIT) != 0 || (nbsz & 15) != 0) { return 0; }
+    if (nhdr != _tlsf_pack_hdr(t, nxt, nbsz, nhdr & 3)) { return 0; }
+    if (nxt == aend) {
+        if (nbsz != 16 || (nhdr & _TLSF_FREE_BIT) != 0) { return 0; }
+    } else if (nbsz < TLSF_MIN_BLK || nbsz > aend - nxt) {
+        return 0;
+    }
 
     let need: int = (16 + new_size + 15) & (-16);
     if (need < TLSF_MIN_BLK) { need = TLSF_MIN_BLK; }
-    if (need <= old_bsz) { return ptr; }
+    let pfree: int = hdr & _TLSF_PFREE_BIT;
+
+    // Shrink in-place (with tail coalescing into next free block) or keep
+    if (need <= old_bsz) {
+        let srem: int = old_bsz - need;
+        if (srem >= TLSF_MIN_BLK) {
+            let tail: int = blk + need;
+            let tail_sz: int = srem;
+            let after_s: int = nxt;
+            let ah_s: int = nhdr;
+            let absz_s: int = nbsz;
+            if (nxt < aend && (nhdr & _TLSF_FREE_BIT) != 0) {
+                let anxt: int = nxt + nbsz;
+                if (anxt > aend) { return 0; }
+                let ah2: int = load64(anxt + 0);
+                let absz2: int = _tlsf_blk_size(ah2);
+                if ((ah2 & _TLSF_PFREE_BIT) == 0 || (absz2 & 15) != 0) { return 0; }
+                if (ah2 != _tlsf_pack_hdr(t, anxt, absz2, ah2 & 3)) { return 0; }
+                if (anxt == aend) {
+                    if (absz2 != 16 || (ah2 & _TLSF_FREE_BIT) != 0) { return 0; }
+                } else if (absz2 < TLSF_MIN_BLK || absz2 > aend - anxt || (ah2 & _TLSF_FREE_BIT) != 0) {
+                    return 0;
+                }
+                _tlsf_remove_free(t, nxt, nbsz);
+                tail_sz = tail_sz + nbsz;
+                after_s = anxt;
+                ah_s = ah2;
+                absz_s = absz2;
+            }
+            store64(blk + 0, _tlsf_pack_hdr(t, blk, need, pfree));
+            store64(tail + 0, _tlsf_pack_hdr(t, tail, tail_sz, _TLSF_FREE_BIT));
+            store64(tail + 8, blk);
+            store64(after_s + 0, _tlsf_pack_hdr(t, after_s, absz_s, (ah_s & _TLSF_FREE_BIT) | _TLSF_PFREE_BIT));
+            store64(after_s + 8, tail);
+            _tlsf_insert_free(t, tail, tail_sz);
+            store64(t + 32, load64(t + 32) - srem);
+        }
+        return ptr;
+    }
 
     // Try in-place expansion into next adjacent free block
-    let nxt: int = blk + old_bsz;
-    if (nxt < aend) {
-        let nhdr: int = load64(nxt + 0);
-        if ((nhdr & _TLSF_FREE_BIT) != 0) {
-            let nbsz: int = _tlsf_blk_size(nhdr);
-            if (nbsz >= TLSF_MIN_BLK && nbsz <= aend - nxt && nhdr == _tlsf_pack_hdr(t, nxt, nbsz, nhdr & 3) && old_bsz + nbsz >= need) {
+    if (nxt < aend && (nhdr & _TLSF_FREE_BIT) != 0 && old_bsz + nbsz >= need) {
+        let after: int = nxt + nbsz;
+        if (after <= aend) {
+            let ah: int = load64(after + 0);
+            let absz: int = _tlsf_blk_size(ah);
+            let after_ok: int = ((ah & _TLSF_PFREE_BIT) != 0 && (absz & 15) == 0 &&
+                                 ah == _tlsf_pack_hdr(t, after, absz, ah & 3)) ? 1 : 0;
+            if (after_ok != 0 && after == aend) {
+                if (absz != 16 || (ah & _TLSF_FREE_BIT) != 0) { after_ok = 0; }
+            } else if (after_ok != 0 && (absz < TLSF_MIN_BLK || absz > aend - after || (ah & _TLSF_FREE_BIT) != 0)) {
+                after_ok = 0;
+            }
+            if (after_ok != 0) {
                 _tlsf_remove_free(t, nxt, nbsz);
                 let tot: int = old_bsz + nbsz;
                 let rem: int = tot - need;
-                let pfree: int = hdr & _TLSF_PFREE_BIT;
                 if (rem >= TLSF_MIN_BLK) {
                     let split: int = blk + need;
                     store64(blk + 0, _tlsf_pack_hdr(t, blk, need, pfree));
                     store64(split + 0, _tlsf_pack_hdr(t, split, rem, _TLSF_FREE_BIT));
                     store64(split + 8, blk);
-                    let after: int = split + rem;
-                    if (after <= aend) { store64(after + 8, split); }
+                    store64(after + 8, split);
                     _tlsf_insert_free(t, split, rem);
                     store64(t + 32, load64(t + 32) + (need - old_bsz));
                 } else {
                     store64(blk + 0, _tlsf_pack_hdr(t, blk, tot, pfree));
-                    let after: int = blk + tot;
-                    if (after <= aend) {
-                        let ah: int = load64(after + 0);
-                        let absz: int = _tlsf_blk_size(ah);
-                        store64(after + 0, _tlsf_pack_hdr(t, after, absz, ah & _TLSF_FREE_BIT));
-                    }
+                    store64(after + 0, _tlsf_pack_hdr(t, after, absz, ah & _TLSF_FREE_BIT));
+                    store64(after + 8, blk);
                     store64(t + 32, load64(t + 32) + (tot - old_bsz));
                 }
                 return ptr;
@@ -419,8 +598,10 @@ fn tlsf_realloc(t: int, ptr: int, new_size: int) -> int {
 
 fn tlsf_verify(t: int) -> int {
     if (t <= 0 || load64(t) != TLSF_MAGIC) { return -1; }
-    let cur: int = load64(t + 8);
+    let astart: int = load64(t + 8);
     let aend: int = load64(t + 16);
+    if (astart <= t || aend <= astart || aend > mem_size() - 16) { return -1; }
+    let cur: int = astart;
     let prev: int = 0;
     let expect_pf: int = 0;
     let lb: int = 0;
@@ -449,8 +630,46 @@ fn tlsf_verify(t: int) -> int {
         cur += bsz;
     }
     if (cur != aend) { return -7; }
+    let sh: int = load64(aend + 0);
+    if (_tlsf_blk_size(sh) != 16 || (sh & _TLSF_FREE_BIT) != 0 ||
+        (((sh & _TLSF_PFREE_BIT) != 0) ? 1 : 0) != expect_pf ||
+        sh != _tlsf_pack_hdr(t, aend, 16, sh & 3) || load64(aend + 8) != prev) {
+        return -9;
+    }
     if (lb != load64(t + 32) || lc != load64(t + 40) ||
         fb != load64(t + 48) || fc != load64(t + 56)) { return -8; }
+
+    let fl_bm: int = load64(t + 24);
+    if ((fl_bm & (~0xFFFFFFFF)) != 0) { return -10; }
+    let list_fc: int = 0;
+    let list_fb: int = 0;
+    for (let fl: int = 0; fl < TLSF_FL_MAX; fl += 1) {
+        let sl_bm: int = load32(t + 64 + fl * 4);
+        let fl_set: int = (fl_bm >>> fl) & 1;
+        if ((sl_bm != 0 && fl_set == 0) || (sl_bm == 0 && fl_set != 0)) { return -10; }
+        for (let sl: int = 0; sl < TLSF_SL_CNT; sl += 1) {
+            let head: int = load64(t + 192 + ((fl * TLSF_SL_CNT + sl) * 8));
+            let sl_set: int = (sl_bm >>> sl) & 1;
+            if ((head != 0 && sl_set == 0) || (head == 0 && sl_set != 0)) { return -10; }
+            let lprev: int = 0;
+            let node: int = head;
+            while (node != 0) {
+                if (node < astart || node >= aend || (node & 15) != 0) { return -11; }
+                let nh: int = load64(node + 0);
+                let nbsz: int = _tlsf_blk_size(nh);
+                if ((nh & _TLSF_FREE_BIT) == 0 || nbsz < TLSF_MIN_BLK || nbsz > aend - node) { return -11; }
+                if (nh != _tlsf_pack_hdr(t, node, nbsz, nh & 3)) { return -11; }
+                if (_tlsf_bin_fl(nbsz) != fl || _tlsf_bin_sl(nbsz) != sl) { return -11; }
+                if (load64(node + 24) != lprev) { return -11; }
+                list_fc += 1;
+                list_fb += nbsz;
+                if (list_fc > fc) { return -11; }
+                lprev = node;
+                node = load64(node + 16);
+            }
+        }
+    }
+    if (list_fc != fc || list_fb != fb) { return -11; }
     return 0;
 }
 
@@ -501,12 +720,15 @@ fn _buddy_unlink(b: int, order: int, pidx: int) {
 }
 
 fn buddy_init(base: int, total_bytes: int, page_size: int) -> int {
-    if (base <= 0 || base < heap_base() || page_size < 64 || (page_size & (page_size - 1)) != 0) {
+    if (base <= 0 || base < heap_base() || page_size < 64 || page_size > (1 << 40) ||
+        (page_size & (page_size - 1)) != 0) {
         return 0;
     }
     if (total_bytes < page_size * 4) { return 0; }
+    let ms: int = mem_size();
+    if (base > ms) { return 0; }
     let b: int = (base + 63) & (-64);
-    let end_lim: int = base + total_bytes;
+    let end_lim: int = (total_bytes > ms - base) ? ms : (base + total_bytes);
     let meta_base: int = b + 512;
 
     // Iteratively fit maximum power-of-2 / whole pages that fit after 512B header + 32B*pages meta
@@ -595,6 +817,7 @@ fn buddy_alloc_order(b: int, order: int) -> int {
 fn buddy_alloc_bytes(b: int, bytes: int) -> int {
     if (b <= 0 || bytes <= 0 || load64(b) != BUDDY_MAGIC) { return 0; }
     let ps: int = load64(b + 8);
+    if (bytes > 9223372036854775807 - ps) { return 0; }
     let need_pages: int = (bytes + ps - 1) >>> load64(b + 16);
     let ord: int = 0;
     while ((1 << ord) < need_pages) {
@@ -643,17 +866,21 @@ const SLOTMAP_MAGIC: int = 0x534C4F544D415031; // "SLOTMAP1"
 // Header (64 bytes):
 //   +0 magic, +8 max_slots, +16 elem_size, +24 count, +32 free_head, +40 gens, +48 nexts, +56 data
 fn slotmap_init(base: int, cap_bytes: int, max_slots: int, elem_size: int) -> int {
-    if (base <= 0 || base < heap_base() || max_slots <= 0 || max_slots > 10000000 || elem_size <= 0) {
+    if (base <= 0 || base < heap_base() || max_slots <= 0 || max_slots > 10000000 ||
+        elem_size <= 0 || elem_size > 1073741824 || cap_bytes <= 64) {
         return 0;
     }
+    let ms: int = mem_size();
+    if (base > ms || cap_bytes > ms - base) { return 0; }
     let esz: int = (elem_size + 7) & (-8);
     let gens_off: int = 64;
     let nexts_off: int = gens_off + max_slots * 8;
     let data_off: int = nexts_off + max_slots * 8;
+    if (max_slots > (9223372036854775807 - data_off) / esz) { return 0; }
     let total_need: int = data_off + max_slots * esz;
     if (cap_bytes < total_need) { return 0; }
     let sm: int = (base + 7) & (-8);
-    if (sm + total_need > base + cap_bytes) { return 0; }
+    if (total_need > cap_bytes - (sm - base)) { return 0; }
 
     store64(sm + 0, SLOTMAP_MAGIC);
     store64(sm + 8, max_slots);
