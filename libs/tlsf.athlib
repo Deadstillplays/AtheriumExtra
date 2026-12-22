@@ -57,7 +57,7 @@ inline fn _tlsf_bin_sl(bsz: int) -> int {
     return sl;
 }
 
-inline fn _tlsf_insert_free(t: int, blk: int, bsz: int) {
+inline fn _tlsf_link_free(t: int, blk: int, bsz: int) {
     let fl: int = 0;
     let sl: int = 0;
     if (bsz < 256) {
@@ -82,6 +82,10 @@ inline fn _tlsf_insert_free(t: int, blk: int, bsz: int) {
     let slm_ptr: int = t + 64 + fl * 4;
     store32(slm_ptr, load32(slm_ptr) | (1 << sl));
     store64(t + 24, load64(t + 24) | (1 << fl));
+}
+
+inline fn _tlsf_insert_free(t: int, blk: int, bsz: int) {
+    _tlsf_link_free(t, blk, bsz);
     store64(t + 48, load64(t + 48) + bsz);
     store64(t + 56, load64(t + 56) + 1);
 }
@@ -168,7 +172,8 @@ inline fn _tlsf_find_suitable(t: int, sz: int) -> int {
     return blk;
 }
 
-fn _tlsf_pop_suitable(t: int, sz: int) -> int {
+// Detach only. tlsf_alloc accounts for the net change once the split is known.
+inline fn _tlsf_detach_suitable(t: int, sz: int) -> int {
     if (sz <= 0 || sz >= _TLSF_MAX_BLK) { return 0; }
     let fl: int = 0;
     let sl: int = 0;
@@ -211,9 +216,6 @@ fn _tlsf_pop_suitable(t: int, sz: int) -> int {
     }
     store64(blk + 16, 0);
     store64(blk + 24, 0);
-    let bsz: int = _tlsf_blk_size(load64(blk + 0));
-    store64(t + 48, load64(t + 48) - bsz);
-    store64(t + 56, load64(t + 56) - 1);
     return blk;
 }
 
@@ -266,7 +268,7 @@ fn tlsf_alloc(t: int, size: int) -> int {
     let need: int = (16 + size + 15) & (-16);
     if (need < TLSF_MIN_BLK) { need = TLSF_MIN_BLK; }
 
-    let blk: int = _tlsf_pop_suitable(t, need);
+    let blk: int = _tlsf_detach_suitable(t, need);
     if (blk == 0) { return 0; }
     let hdr: int = load64(blk + 0);
     let bsz: int = _tlsf_blk_size(hdr);
@@ -283,17 +285,19 @@ fn tlsf_alloc(t: int, size: int) -> int {
         if (after <= aend) {
             store64(after + 8, split);
         }
-        _tlsf_insert_free(t, split, rem);
+        // The remainder replaces the detached block without changing the count.
+        _tlsf_link_free(t, split, rem);
         bsz = need;
     } else {
-        store64(blk + 0, _tlsf_pack_hdr(t, blk, bsz, pfree));
+        store64(t + 56, load64(t + 56) - 1);
+        store64(blk + 0, hdr & (~_TLSF_FREE_BIT));
         let nxt: int = blk + bsz;
         if (nxt <= aend) {
             let nh: int = load64(nxt + 0);
-            let nbsz: int = _tlsf_blk_size(nh);
-            store64(nxt + 0, _tlsf_pack_hdr(t, nxt, nbsz, nh & _TLSF_FREE_BIT));
+            store64(nxt + 0, nh & (~_TLSF_PFREE_BIT));
         }
     }
+    store64(t + 48, load64(t + 48) - bsz);
     store64(t + 32, load64(t + 32) + bsz);
     store64(t + 40, load64(t + 40) + 1);
     return blk + 16;
@@ -323,8 +327,7 @@ priv fn _tlsf_trim_tail(t: int, blk: int, bsz: int, pfree: int, need_sz: int) {
     store64(tail + 8, blk);
     if (after <= aend) {
         let nh: int = load64(after + 0);
-        let nbsz: int = _tlsf_blk_size(nh);
-        store64(after + 0, _tlsf_pack_hdr(t, after, nbsz, (nh & _TLSF_FREE_BIT) | _TLSF_PFREE_BIT));
+        store64(after + 0, nh | _TLSF_PFREE_BIT);
         store64(after + 8, tail);
     }
     _tlsf_insert_free(t, tail, tail_sz);
@@ -473,8 +476,12 @@ fn tlsf_free(t: int, ptr: int) -> int {
         nbsz = after_bsz;
     }
 
-    store64(blk + 0, _tlsf_pack_hdr(t, blk, bsz, pfree | _TLSF_FREE_BIT));
-    store64(nxt + 0, _tlsf_pack_hdr(t, nxt, nbsz, (nhdr & _TLSF_FREE_BIT) | _TLSF_PFREE_BIT));
+    if (has_prev == 0 && has_nxt_free == 0) {
+        store64(blk + 0, hdr | _TLSF_FREE_BIT);
+    } else {
+        store64(blk + 0, _tlsf_pack_hdr(t, blk, bsz, pfree | _TLSF_FREE_BIT));
+    }
+    store64(nxt + 0, nhdr | _TLSF_PFREE_BIT);
     store64(nxt + 8, blk);
     _tlsf_insert_free(t, blk, bsz);
     return 0;
