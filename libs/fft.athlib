@@ -378,3 +378,120 @@ fn fft_shift(re: int, im: int, n: int) -> int {
     }
     return 0;
 }
+
+// Orthonormal 8-point factors C[k] = cos(k*pi/16)/2. C[4] also gives
+// the DC scale 1/sqrt(8). Each line uses 16 multiplies and no trig calls.
+const _DCT8_C1: float = 0.49039264020161522456;
+const _DCT8_C2: float = 0.46193976625564337806;
+const _DCT8_C3: float = 0.41573480615127261854;
+const _DCT8_C4: float = 0.35355339059327376220;
+const _DCT8_C5: float = 0.27778511650980111237;
+const _DCT8_C6: float = 0.19134171618254488586;
+const _DCT8_C7: float = 0.09754516100806413392;
+const _DCT8_R: float = 0.70710678118654752440;
+
+// Read all eight samples before writing so that src == dst is safe.
+fn _dct8_line(src: int, dst: int, step: int) {
+    let x0 = load_f64(src);
+    let x7 = load_f64(src + 7 * step);
+    let s0 = x0 + x7;
+    let d0 = x0 - x7;
+    let x1 = load_f64(src + step);
+    let x6 = load_f64(src + 6 * step);
+    let s1 = x1 + x6;
+    let d1 = x1 - x6;
+    let x2 = load_f64(src + 2 * step);
+    let x5 = load_f64(src + 5 * step);
+    let s2 = x2 + x5;
+    let d2 = x2 - x5;
+    let x3 = load_f64(src + 3 * step);
+    let x4 = load_f64(src + 4 * step);
+    let s3 = x3 + x4;
+    let d3 = x3 - x4;
+
+    // Even frequencies use a four-point DCT of the symmetric sums.
+    let a = s0 + s3;
+    let b = s1 + s2;
+    let c = s0 - s3;
+    let d = s1 - s2;
+    store_f64(dst, (a + b) * _DCT8_C4);
+    store_f64(dst + 4 * step, (a - b) * _DCT8_C4);
+    store_f64(dst + 2 * step, c * _DCT8_C2 + d * _DCT8_C6);
+    store_f64(dst + 6 * step, c * _DCT8_C6 - d * _DCT8_C2);
+
+    // Factor the odd half into a 45-degree butterfly and two rotations.
+    let p = (d1 + d2) * _DCT8_R;
+    let q = (d1 - d2) * _DCT8_R;
+    let u = d0 + p;
+    let v = d3 + q;
+    let w = d0 - p;
+    let z = d3 - q;
+    store_f64(dst + step, u * _DCT8_C1 + v * _DCT8_C7);
+    store_f64(dst + 7 * step, u * _DCT8_C7 - v * _DCT8_C1);
+    store_f64(dst + 3 * step, w * _DCT8_C3 - z * _DCT8_C5);
+    store_f64(dst + 5 * step, w * _DCT8_C5 + z * _DCT8_C3);
+}
+
+// Apply the transposed factors in reverse order for the orthonormal inverse.
+fn _idct8_line(src: int, dst: int, step: int) {
+    let y0 = load_f64(src);
+    let y4 = load_f64(src + 4 * step);
+    let a = (y0 + y4) * _DCT8_C4;
+    let b = (y0 - y4) * _DCT8_C4;
+    let y2 = load_f64(src + 2 * step);
+    let y6 = load_f64(src + 6 * step);
+    let c = y2 * _DCT8_C2 + y6 * _DCT8_C6;
+    let d = y2 * _DCT8_C6 - y6 * _DCT8_C2;
+    let y1 = load_f64(src + step);
+    let y7 = load_f64(src + 7 * step);
+    let u = y1 * _DCT8_C1 + y7 * _DCT8_C7;
+    let v = y1 * _DCT8_C7 - y7 * _DCT8_C1;
+    let y3 = load_f64(src + 3 * step);
+    let y5 = load_f64(src + 5 * step);
+    let w = y3 * _DCT8_C3 + y5 * _DCT8_C5;
+    let z = y5 * _DCT8_C3 - y3 * _DCT8_C5;
+
+    let s0 = a + c;
+    let d0 = u + w;
+    store_f64(dst, s0 + d0);
+    store_f64(dst + 7 * step, s0 - d0);
+    let s3 = a - c;
+    let d3 = v + z;
+    store_f64(dst + 3 * step, s3 + d3);
+    store_f64(dst + 4 * step, s3 - d3);
+    let p = u - w;
+    let q = v - z;
+    let s1 = b + d;
+    let d1 = (p + q) * _DCT8_R;
+    store_f64(dst + step, s1 + d1);
+    store_f64(dst + 6 * step, s1 - d1);
+    let s2 = b - d;
+    let d2 = (p - q) * _DCT8_R;
+    store_f64(dst + 2 * step, s2 + d2);
+    store_f64(dst + 5 * step, s2 - d2);
+}
+
+fn _dct8_buffers(src: int, dst: int) -> int {
+    let base = heap_base();
+    let last = mem_size() - 512;
+    if (src < base || dst < base || src > last || dst > last) { return 0; }
+    return src == dst || src + 512 <= dst || dst + 512 <= src;
+}
+
+// Orthonormal 2D DCT-II. Both addresses designate 64 row-major f64 values
+// in caller-owned heap storage. Exact in-place use needs no scratch space.
+// Return 0 on success or -1 before writing on invalid ranges or partial overlap.
+fn dct8x8_forward(src: int, dst: int) -> int {
+    if (!_dct8_buffers(src, dst)) { return -1; }
+    for (let i = 0; i < 512; i += 64) { _dct8_line(src + i, dst + i, 8); }
+    for (let i = 0; i < 64; i += 8) { _dct8_line(dst + i, dst + i, 64); }
+    return 0;
+}
+
+// Orthonormal 2D DCT-III. Same storage and return contract as dct8x8_forward.
+fn dct8x8_inverse(src: int, dst: int) -> int {
+    if (!_dct8_buffers(src, dst)) { return -1; }
+    for (let i = 0; i < 512; i += 64) { _idct8_line(src + i, dst + i, 8); }
+    for (let i = 0; i < 64; i += 8) { _idct8_line(dst + i, dst + i, 64); }
+    return 0;
+}
